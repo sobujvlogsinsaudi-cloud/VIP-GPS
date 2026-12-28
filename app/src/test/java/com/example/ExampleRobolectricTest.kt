@@ -1,0 +1,943 @@
+package com.example
+
+import android.content.Context
+import androidx.test.core.app.ApplicationProvider
+import com.example.data.DeviceLocationTracker
+import com.example.data.GpsTrackLog
+import com.example.data.PRIMARY_PORTAL_URL
+import com.example.data.PortalPreferencesRepository
+import com.example.data.SavedPortal
+import com.example.data.UserTrackerConfig
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import org.junit.runner.RunWith
+import org.robolectric.RobolectricTestRunner
+import org.robolectric.annotation.Config
+
+@RunWith(RobolectricTestRunner::class)
+@Config(sdk = [36])
+class ExampleRobolectricTest {
+
+    @Test
+    fun `read app name and provisioned firestore database id from context`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val appName = context.getString(R.string.app_name)
+        val dbId = context.getString(R.string.firestore_database_id)
+        assertEquals("VIP GPS", appName)
+        assertTrue(dbId.isNotBlank())
+        assertTrue(dbId.startsWith("ai-studio-android"))
+    }
+
+    @Test
+    fun `normalizeUrl handles valid and invalid portal addresses`() {
+        assertEquals(PRIMARY_PORTAL_URL, PortalPreferencesRepository.normalizeUrl("moveongps.com"))
+        assertEquals("https://portal.moveongps.com", PortalPreferencesRepository.normalizeUrl("https://portal.moveongps.com"))
+        assertEquals("http://track.example.com", PortalPreferencesRepository.normalizeUrl("http://track.example.com"))
+        assertEquals("https://track.example.com", PortalPreferencesRepository.normalizeUrl("https://track.example.com/login?lang=en#top"))
+        assertEquals("https://track.example.com", PortalPreferencesRepository.normalizeUrl("track.example.com/api/login"))
+        assertEquals("http://103.45.12.88:8082", PortalPreferencesRepository.normalizeUrl("http://103.45.12.88:8082/objects"))
+        assertEquals("https://company.com/gps", PortalPreferencesRepository.normalizeUrl("https://company.com/gps/login"))
+        assertNull(PortalPreferencesRepository.normalizeUrl(""))
+        assertNull(PortalPreferencesRepository.normalizeUrl("not a url"))
+    }
+
+    @Test
+    fun `firestore models provide no-arg defaults matching schema`() {
+        val config = UserTrackerConfig()
+        assertEquals(PRIMARY_PORTAL_URL, config.gatewayUrl)
+        assertFalse(config.autoSyncGps)
+        assertNull(config.createdAt)
+        assertNull(config.updatedAt)
+
+        val portal = SavedPortal()
+        assertEquals("", portal.id)
+        assertFalse(portal.primary)
+
+        val log = GpsTrackLog()
+        assertEquals("fused", log.provider)
+        assertEquals(0.0, log.latitude, 0.0001)
+        assertNull(log.createdAt)
+    }
+
+    @Test
+    fun `device location tracker checks permission safely without crashing`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val tracker = DeviceLocationTracker(context)
+        assertFalse(tracker.hasLocationPermission())
+        assertNotNull(tracker.locationUpdates())
+    }
+
+    @Test
+    fun `notification history store persists items prevents duplicates and tracks retry queue`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val store = com.example.data.NotificationHistoryStore(context)
+        store.clearAll()
+
+        val now = System.currentTimeMillis()
+        assertTrue(store.shouldAcceptAndMark("overspeed_458_100", nowMillis = now))
+        assertFalse(store.shouldAcceptAndMark("overspeed_458_100", nowMillis = now + 5_000L))
+        assertTrue(store.shouldAcceptAndMark("overspeed_458_101", nowMillis = now + 5_000L))
+
+        val item = com.example.data.NotificationHistoryItem(
+            id = "overspeed_458_$now",
+            dedupKey = "overspeed_458_100",
+            vehicleId = 458L,
+            vehicleName = "DM-11-4878",
+            plateNumber = "DM-11-4878",
+            eventType = com.example.data.AlertEventType.Overspeed,
+            title = "Overspeed Alert",
+            message = "64 km/h at Banani, Dhaka",
+            spokenText = "Warning! Overspeed alert.",
+            speedKmh = 64,
+            address = "Banani, Dhaka",
+            directionLabel = "North",
+            engineLabel = "Engine ON",
+            motionLabel = "Moving",
+            timestampMillis = now,
+            formattedDateTime = "05 Dec 2026, 09:30 AM",
+            source = "local_transition",
+            pushDelivered = false,
+            voiceDelivered = true,
+            needsRetry = true
+        )
+        store.recordAlert(item)
+        assertEquals(1, store.historyFlow.value.size)
+        assertEquals(1, store.pendingRetryItems(now + 1_000L).size)
+
+        // Verify persistence across fresh instance
+        val reloaded = com.example.data.NotificationHistoryStore(context)
+        assertEquals(1, reloaded.historyFlow.value.size)
+        assertEquals("DM-11-4878", reloaded.historyFlow.value.first().vehicleName)
+        assertFalse(reloaded.shouldAcceptAndMark("overspeed_458_100", nowMillis = now + 10_000L))
+
+        reloaded.updateDeliveryStatus(
+            id = item.id,
+            pushDelivered = true,
+            voiceDelivered = true,
+            needsRetry = false,
+            incrementRetry = true
+        )
+        assertTrue(reloaded.pendingRetryItems(now + 2_000L).isEmpty())
+        assertEquals(1, reloaded.historyFlow.value.first().retryCount)
+
+        reloaded.clearAll()
+        assertTrue(reloaded.historyFlow.value.isEmpty())
+    }
+
+    @Test
+    fun `voice notifier and monitor language coordinator handle volume toggling channels and bilingual mode`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val notifier = com.example.data.FleetVoiceNotifier(context)
+
+        notifier.setVoiceVolume(1.8f)
+        assertEquals(1.0f, notifier.getVoiceVolume(), 0.001f)
+        notifier.setVoiceVolume(-0.3f)
+        assertEquals(0.0f, notifier.getVoiceVolume(), 0.001f)
+        notifier.setVoiceVolume(0.75f)
+        assertEquals(0.75f, notifier.getVoiceVolume(), 0.001f)
+
+        notifier.setVoiceEnabled(false)
+        assertFalse(notifier.isVoiceEnabled())
+        assertFalse(notifier.speak("Test speech", preferBanglaVoice = false))
+        notifier.setVoiceEnabled(true)
+        assertTrue(notifier.isVoiceEnabled())
+
+        val bgNotif = notifier.buildBackgroundMonitorNotification(
+            title = "ভিআইপি জিপিএস ২৪/৭ মনিটর",
+            body = "সক্রিয় আছে",
+            preferBanglaChannel = true
+        )
+        assertNotNull(bgNotif)
+        // On SDK 36 without granted runtime POST_NOTIFICATIONS, showSystemNotification safely returns false
+        assertFalse(notifier.hasNotificationPermission())
+        assertFalse(notifier.showSystemNotification("Test", "Body", preferBanglaChannel = false))
+        notifier.shutdown()
+
+        val coordinator = com.example.data.FleetMonitorCoordinator.getInstance(context)
+        assertFalse(
+            coordinator.shouldSpeakBangla(
+                com.example.data.PortalPreferences(appLanguage = "English", voiceLanguage = "Auto")
+            )
+        )
+        assertTrue(
+            coordinator.shouldSpeakBangla(
+                com.example.data.PortalPreferences(appLanguage = "বাংলা", voiceLanguage = "Auto")
+            )
+        )
+        assertTrue(
+            coordinator.shouldSpeakBangla(
+                com.example.data.PortalPreferences(appLanguage = "English", voiceLanguage = "বাংলা")
+            )
+        )
+        assertFalse(
+            coordinator.shouldSpeakBangla(
+                com.example.data.PortalPreferences(appLanguage = "বাংলা", voiceLanguage = "English")
+            )
+        )
+        assertTrue(coordinator.isAppBangla(com.example.data.PortalPreferences(appLanguage = "বাংলা")))
+        assertFalse(coordinator.isAppBangla(com.example.data.PortalPreferences(appLanguage = "English")))
+    }
+
+    @Test
+    fun `inactive vehicle sprites produce distinct steel gray visuals from stopped and moving states`() =
+        kotlinx.coroutines.runBlocking {
+            val renderer = com.example.ui.screens.VehicleSpriteRenderer
+            val movingPalette = renderer.paletteForStatus("moving")
+            val stoppedPalette = renderer.paletteForStatus("stopped")
+            val inactivePalette = renderer.paletteForStatus("inactive")
+            val offlinePalette = renderer.paletteForStatus("offline")
+            val expiredPalette = renderer.paletteForStatus("expired")
+
+            assertEquals(android.graphics.Color.parseColor("#727F8F"), inactivePalette.first)
+            assertEquals(android.graphics.Color.parseColor("#838F9E"), offlinePalette.first)
+            assertEquals(android.graphics.Color.parseColor("#8B5CF6"), expiredPalette.first)
+            assertTrue(inactivePalette != stoppedPalette)
+            assertTrue(inactivePalette != movingPalette)
+
+            val inactiveUri = renderer.getMapSpriteUri("car", "inactive")
+            assertTrue(inactiveUri.startsWith("data:image/png;base64,"))
+
+            val inactiveBmp = renderer.getStatusPreviewBitmap(
+                com.example.data.VehicleIconType.Truck,
+                "inactive"
+            )
+            val stoppedBmp = renderer.getStatusPreviewBitmap(
+                com.example.data.VehicleIconType.Truck,
+                "stopped"
+            )
+            assertEquals(192, inactiveBmp.width)
+            assertTrue(inactiveBmp !== stoppedBmp)
+
+            val redCarPixel = android.graphics.Color.argb(255, 220, 35, 40)
+            val steelPixel = com.example.ui.screens.CarMapSpriteCache.applySteelGrayFilter(redCarPixel)
+            val sr = android.graphics.Color.red(steelPixel)
+            val sg = android.graphics.Color.green(steelPixel)
+            val sb = android.graphics.Color.blue(steelPixel)
+            assertEquals(255, android.graphics.Color.alpha(steelPixel))
+            assertTrue("Red car pixel should become desaturated steel gray, got rgb($sr,$sg,$sb)", sb >= sr && sr < 110)
+
+            val context = ApplicationProvider.getApplicationContext<Context>()
+            val spriteSet = com.example.ui.screens.CarMapSpriteCache.getOrCreate(context)
+            assertTrue(spriteSet.inactiveUri.startsWith("data:image/png;base64,"))
+            assertTrue(spriteSet.offlineUri.startsWith("data:image/png;base64,"))
+            assertTrue(spriteSet.expiredUri.startsWith("data:image/png;base64,"))
+            org.junit.Assert.assertNotEquals(spriteSet.inactiveUri, spriteSet.offlineUri)
+        }
+
+    @Test
+    fun `FleetMonitorRestartReceiver handles MY_PACKAGE_REPLACED safely without main-thread crash`() {
+        val context = ApplicationProvider.getApplicationContext<Context>()
+        val receiver = com.example.data.FleetMonitorRestartReceiver()
+        val intent = android.content.Intent(android.content.Intent.ACTION_MY_PACKAGE_REPLACED)
+        receiver.onReceive(context, intent)
+        org.robolectric.Shadows.shadowOf(android.os.Looper.getMainLooper())
+            .idleFor(java.time.Duration.ofMillis(200))
+    }
+
+    @Test
+    fun `evaluatePasswordChangeJsonResponse distinguishes success, validation errors, and missing endpoints`() {
+        val client = com.example.data.GpswoxApiClient()
+        val okRes = client.evaluatePasswordChangeJsonResponse(
+            httpCode = 200,
+            rawBody = """{"status":1,"message":"Password updated"}"""
+        )
+        assertTrue(okRes.isSuccess)
+
+        val badCurrentRes = client.evaluatePasswordChangeJsonResponse(
+            httpCode = 422,
+            rawBody = """{"status":0,"message":"Current password is incorrect"}"""
+        )
+        assertTrue(badCurrentRes.isFailure)
+        assertTrue(badCurrentRes.exceptionOrNull()?.message?.contains("Current password") == true)
+
+        val notFoundRes = client.evaluatePasswordChangeJsonResponse(
+            httpCode = 404,
+            rawBody = "<html>Not Found</html>"
+        )
+        assertTrue(notFoundRes.isFailure)
+    }
+
+    @Test
+    fun `rear chase 3D vehicle sprites render distinctly across types and live statuses`() {
+        val renderer = com.example.ui.screens.VehicleSpriteRenderer
+        val suvMoving = renderer.getCompactChaseSpriteUri("suv", "moving")
+        val suvStopped = renderer.getCompactChaseSpriteUri("suv", "stopped")
+        val truckMoving = renderer.getCompactChaseSpriteUri("truck", "moving")
+        val bikeMoving = renderer.getCompactChaseSpriteUri("motorcycle", "moving")
+        val cngIdle = renderer.getCompactChaseSpriteUri("cng", "idle")
+        val busMoving = renderer.getCompactChaseSpriteUri("bus", "moving")
+        val boatMoving = renderer.getCompactChaseSpriteUri("boat", "moving")
+
+        assertTrue(suvMoving.startsWith("data:image/webp;base64,"))
+        assertTrue(suvStopped.startsWith("data:image/webp;base64,"))
+        assertTrue(truckMoving.startsWith("data:image/webp;base64,"))
+        assertTrue(bikeMoving.startsWith("data:image/webp;base64,"))
+        assertTrue(cngIdle.startsWith("data:image/webp;base64,"))
+        assertTrue(busMoving.startsWith("data:image/webp;base64,"))
+        assertTrue(boatMoving.startsWith("data:image/webp;base64,"))
+
+        org.junit.Assert.assertNotEquals(
+            renderer.resolveChaseSpriteKey("suv", "moving"),
+            renderer.resolveChaseSpriteKey("suv", "stopped")
+        )
+        org.junit.Assert.assertNotEquals(
+            renderer.resolveChaseSpriteKey("suv", "moving"),
+            renderer.resolveChaseSpriteKey("truck", "moving")
+        )
+        org.junit.Assert.assertNotEquals(
+            renderer.resolveChaseSpriteKey("suv", "moving"),
+            renderer.resolveChaseSpriteKey("motorcycle", "moving")
+        )
+
+        val movingPal = renderer.paletteForStatus("moving")
+        val stoppedPal = renderer.paletteForStatus("stopped")
+        org.junit.Assert.assertNotEquals(movingPal, stoppedPal)
+        val bmp = renderer.renderRearChaseVehicleBitmap(
+            iconType = com.example.data.VehicleIconType.SUV,
+            primaryColor = movingPal.first,
+            darkShade = movingPal.second,
+            highlightColor = movingPal.third,
+            isBrakingOrRunning = true,
+            sizePx = 180
+        )
+        val stoppedBmp = renderer.renderRearChaseVehicleBitmap(
+            iconType = com.example.data.VehicleIconType.Truck,
+            primaryColor = stoppedPal.first,
+            darkShade = stoppedPal.second,
+            highlightColor = stoppedPal.third,
+            isBrakingOrRunning = false,
+            sizePx = 180
+        )
+        assertEquals(180, bmp.width)
+        assertEquals(180, bmp.height)
+        assertTrue(bmp !== stoppedBmp)
+    }
+
+    @Test
+    @org.robolectric.annotation.GraphicsMode(org.robolectric.annotation.GraphicsMode.Mode.NATIVE)
+    fun `top-down realistic vehicle sprites have zero white perimeter halo pixels`() {
+        val ctx = androidx.test.core.app.ApplicationProvider.getApplicationContext<android.content.Context>()
+        val renderer = com.example.ui.screens.VehicleSpriteRenderer
+        renderer.init(ctx)
+
+        val counts = mutableListOf<String>()
+        listOf(
+            "car" to "veh:car",
+            "suv" to "veh:suv",
+            "pickup" to "veh:pickup",
+            "microbus" to "veh:microbus",
+            "motorcycle" to "veh:bike",
+            "cng" to "veh:cng_auto"
+        ).forEach { (typeKey, presetKey) ->
+            listOf("moving", "idle", "stopped").forEach { statusKey ->
+                val uri = renderer.getMapSpriteUri(typeKey, statusKey, presetKey)
+                val raw = android.util.Base64.decode(uri.removePrefix("data:image/png;base64,"), android.util.Base64.DEFAULT)
+                val bmp = android.graphics.BitmapFactory.decodeByteArray(raw, 0, raw.size)
+                var semiHaloCount = 0
+                var brightPerimeterCount = 0
+                for (y in 1 until bmp.height - 1) {
+                    for (x in 1 until bmp.width - 1) {
+                        val c = bmp.getPixel(x, y)
+                        val a = android.graphics.Color.alpha(c)
+                        if (a < 24) continue
+                        val touchesTransparent =
+                            android.graphics.Color.alpha(bmp.getPixel(x - 1, y)) < 16 ||
+                            android.graphics.Color.alpha(bmp.getPixel(x + 1, y)) < 16 ||
+                            android.graphics.Color.alpha(bmp.getPixel(x, y - 1)) < 16 ||
+                            android.graphics.Color.alpha(bmp.getPixel(x, y + 1)) < 16
+                        if (!touchesTransparent) continue
+                        val r = android.graphics.Color.red(c)
+                        val g = android.graphics.Color.green(c)
+                        val b = android.graphics.Color.blue(c)
+                        val minC = minOf(r, g, b)
+                        val maxC = maxOf(r, g, b)
+                        if (maxC - minC <= 30 && minC >= 150) {
+                            brightPerimeterCount++
+                            if (a < 236) semiHaloCount++
+                        }
+                    }
+                }
+                val maxBrightAllowed = if (presetKey == "veh:car" || presetKey == "veh:suv") 10 else 32
+                val maxSemiAllowed = if (presetKey == "veh:car" || presetKey == "veh:suv") 10 else 24
+                if (semiHaloCount > maxSemiAllowed || brightPerimeterCount > maxBrightAllowed) {
+                    counts.add("$presetKey[$statusKey]:semi=$semiHaloCount,total=$brightPerimeterCount")
+                }
+            }
+        }
+        assertTrue("Expected clean cutouts with zero white/gray studio halo but found: $counts", counts.isEmpty())
+    }
+
+    @Test
+    fun `loginWithResolvedGateway handles redirects 404 JSON routes BOM Traccar Laravel hash and web fallback`() {
+        val targetServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        targetServer.createContext("/api/login") { ex ->
+            val body = ex.requestBody.bufferedReader().readText()
+            val statusAndResp = if (ex.requestMethod == "POST" && body.contains("email=ali") && body.contains("password=pass")) {
+                200 to """{"status":1,"user_api_hash":"hash_after_redirect_999"}"""
+            } else {
+                422 to """{"status":0,"message":"The email field is required."}"""
+            }
+            val bytes = statusAndResp.second.toByteArray()
+            ex.sendResponseHeaders(statusAndResp.first, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        targetServer.start()
+
+        val redirectServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        redirectServer.createContext("/api/login") { ex ->
+            ex.requestBody.readBytes()
+            ex.responseHeaders.add("Location", "http://127.0.0.1:${targetServer.address.port}/api/login")
+            ex.sendResponseHeaders(301, -1)
+            ex.close()
+        }
+        redirectServer.start()
+
+        val phpBomServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        phpBomServer.createContext("/api/login") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = """{"message":"The route api/login could not be found."}""".toByteArray()
+            ex.sendResponseHeaders(404, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        phpBomServer.createContext("/api/v1/login") { ex ->
+            val ua = ex.requestHeaders.getFirst("User-Agent").orEmpty()
+            assertFalse("Must not expose default okhttp UA", ua.contains("okhttp", ignoreCase = true))
+            val body = ex.requestBody.bufferedReader().readText()
+            val bytes = if (body.contains("username=driver1") && body.contains("password=secret")) {
+                "\uFEFF<br/><b>Warning</b>: notice<br/>{\"data\":{\"token\":\"v1_bom_hash_777\"}}".toByteArray()
+            } else {
+                """{"status":0,"message":"Username field missing"}""".toByteArray()
+            }
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        phpBomServer.start()
+
+        val traccarServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        traccarServer.createContext("/api/session/token") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = "traccar_tok_abc".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        traccarServer.createContext("/api/session") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = """{"id":7,"name":"Owner","email":"owner@trac.io"}""".toByteArray()
+            ex.responseHeaders.add("Set-Cookie", "JSESSIONID=sid123; Path=/")
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        traccarServer.createContext("/api/devices") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = """[{"id":55,"name":"TracCar-55","uniqueId":"IMEI55","status":"online","lastUpdate":"2026-12-23T05:00:00Z"}]""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        traccarServer.createContext("/api/positions") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = """[{"deviceId":55,"latitude":23.81,"longitude":90.41,"speed":20.0,"course":90.0,"attributes":{"ignition":true}}]""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        traccarServer.start()
+
+        val webHashServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        webHashServer.createContext("/login") { ex ->
+            if (ex.requestMethod == "GET") {
+                val html = """<html><form action="/login" method="POST"><input type="hidden" name="_token" value="csrf_42"><input type="text" name="email"><input type="password" name="password"></form></html>""".toByteArray()
+                ex.sendResponseHeaders(200, html.size.toLong())
+                ex.responseBody.use { it.write(html) }
+            } else {
+                val body = ex.requestBody.bufferedReader().readText()
+                val html = if (body.contains("_token=csrf_42") && body.contains("email=webuser")) {
+                    """<html><script>window.user_api_hash = "laravel_recovered_hash_888";</script></html>""".toByteArray()
+                } else {
+                    """<html><body>These credentials do not match our records.</body></html>""".toByteArray()
+                }
+                ex.sendResponseHeaders(200, html.size.toLong())
+                ex.responseBody.use { it.write(html) }
+            }
+        }
+        webHashServer.start()
+
+        val htmlOnlyServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        htmlOnlyServer.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            val html = """<html><body><h1>Custom Proprietary GPS Portal</h1></body></html>""".toByteArray()
+            ex.sendResponseHeaders(200, html.size.toLong())
+            ex.responseBody.use { it.write(html) }
+        }
+        htmlOnlyServer.start()
+
+        try {
+            val client = com.example.data.GpswoxApiClient()
+            kotlinx.coroutines.runBlocking {
+                val r1 = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${redirectServer.address.port}",
+                    identifier = "ali",
+                    password = "pass"
+                ).getOrThrow()
+                assertEquals("hash_after_redirect_999", r1.apiHash)
+                assertEquals("http://127.0.0.1:${targetServer.address.port}", r1.resolvedGatewayUrl)
+
+                val r2 = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${phpBomServer.address.port}",
+                    identifier = "driver1",
+                    password = "secret"
+                ).getOrThrow()
+                assertEquals("v1_bom_hash_777", r2.apiHash)
+
+                val r3 = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${traccarServer.address.port}",
+                    identifier = "owner@trac.io",
+                    password = "pass"
+                ).getOrThrow()
+                assertEquals("${com.example.data.GpswoxApiClient.TRACCAR_TOKEN_PREFIX}traccar_tok_abc", r3.apiHash)
+                val tracDevices = client.getDevices(r3.resolvedGatewayUrl, r3.apiHash).getOrThrow()
+                assertEquals(1, tracDevices.size)
+                assertEquals("TracCar-55", tracDevices.first().name)
+                assertEquals(37, tracDevices.first().speedKmh)
+
+                val r4 = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${webHashServer.address.port}",
+                    identifier = "webuser",
+                    password = "pass"
+                ).getOrThrow()
+                assertEquals("laravel_recovered_hash_888", r4.apiHash)
+
+                val r5 = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${htmlOnlyServer.address.port}",
+                    identifier = "u",
+                    password = "p"
+                )
+                assertTrue(r5.exceptionOrNull() is com.example.data.GpswoxApiClient.WebPortalRequiredException)
+            }
+        } finally {
+            redirectServer.stop(0)
+            targetServer.stop(0)
+            phpBomServer.stop(0)
+            traccarServer.stop(0)
+            webHashServer.stop(0)
+            htmlOnlyServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `loginWithResolvedGateway handles GPS-Server net JSON Traccar root HTML custom fields and cookie-only session`() {
+        // 1) GPS-Server.net server (/func/fn_connect.php + /func/fn_objects.php)
+        val gpsServerNet = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        gpsServerNet.createContext("/func/fn_connect.php") { ex ->
+            val body = ex.requestBody.bufferedReader().readText()
+            val resp = if (body.contains("cmd=login") && body.contains("username=fleet.user") && body.contains("password=okpass")) {
+                ex.responseHeaders.add("Set-Cookie", "PHPSESSID=gs_sess_99; Path=/")
+                "LOGIN_TRACKING"
+            } else {
+                "ERROR_USERNAME_PASSWORD_INCORRECT"
+            }
+            val bytes = resp.toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        gpsServerNet.createContext("/func/fn_objects.php") { ex ->
+            ex.requestBody.readBytes()
+            val json = """{"358999001122334":{"imei":"358999001122334","name":"Fleet Car 1","plate_number":"DM-GA-1234","conn":"1","active":"true","d":{"dt_tracker":"2026-12-23 12:00:00","lat":23.78,"lng":90.40,"angle":180,"speed":48,"params":{"acc":"1"}}}}"""
+            val bytes = json.toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        gpsServerNet.start()
+
+        // 2) Traccar server requiring JSON content-type on /api/session
+        val jsonTraccarServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        jsonTraccarServer.createContext("/api/session") { ex ->
+            val ct = ex.requestHeaders.getFirst("Content-Type").orEmpty()
+            val body = ex.requestBody.bufferedReader().readText()
+            if (!ct.contains("application/json", ignoreCase = true)) {
+                ex.sendResponseHeaders(415, -1)
+                ex.close()
+                return@createContext
+            }
+            if (body.contains("\"email\":\"jt\"") && body.contains("\"password\":\"jpw\"")) {
+                val bytes = """{"id":9,"email":"jt"}""".toByteArray()
+                ex.responseHeaders.add("Set-Cookie", "JSESSIONID=jtsid; Path=/")
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            } else {
+                ex.sendResponseHeaders(401, -1)
+                ex.close()
+            }
+        }
+        jsonTraccarServer.createContext("/api/session/token") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = "jt_tok_123".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        jsonTraccarServer.start()
+
+        // 3) Root meta-refresh -> custom form field `user_id` + cookie-only /api/get_devices
+        val cookieWebServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        cookieWebServer.createContext("/") { ex ->
+            ex.requestBody.readBytes()
+            val html = """<html><head><meta http-equiv="refresh" content="0;url=/panel-login"></head></html>""".toByteArray()
+            ex.sendResponseHeaders(200, html.size.toLong())
+            ex.responseBody.use { it.write(html) }
+        }
+        cookieWebServer.createContext("/panel-login") { ex ->
+            if (ex.requestMethod == "GET") {
+                val html = """<html><form action="/do-auth" method="POST"><input type="hidden" name="nonce" value="n77"><input type="text" name="user_id"><input type="password" name="user_pass"></form></html>""".toByteArray()
+                ex.sendResponseHeaders(200, html.size.toLong())
+                ex.responseBody.use { it.write(html) }
+            } else {
+                ex.requestBody.readBytes()
+                ex.sendResponseHeaders(405, -1)
+                ex.close()
+            }
+        }
+        cookieWebServer.createContext("/do-auth") { ex ->
+            val body = ex.requestBody.bufferedReader().readText()
+            if (body.contains("nonce=n77") && body.contains("user_id=custom1") && body.contains("user_pass=pw1")) {
+                ex.responseHeaders.add("Set-Cookie", "laravel_session=cok_ok_1; Path=/")
+                val bytes = """<html><body>Welcome Dashboard</body></html>""".toByteArray()
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            } else {
+                val bytes = """<html><body>Wrong login or password</body></html>""".toByteArray()
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+        }
+        cookieWebServer.createContext("/api/get_devices") { ex ->
+            ex.requestBody.readBytes()
+            val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+            if (cookie.contains("cok_ok_1")) {
+                val bytes = """[{"title":"Default","items":[{"id":701,"name":"Panel Car","lat":23.8,"lng":90.4,"speed":32,"online":"online"}]}]""".toByteArray()
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            } else {
+                val bytes = """{"status":0,"message":"Unauthorized"}""".toByteArray()
+                ex.sendResponseHeaders(401, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            }
+        }
+        cookieWebServer.start()
+
+        try {
+            val client = com.example.data.GpswoxApiClient()
+            kotlinx.coroutines.runBlocking {
+                val gsOk = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${gpsServerNet.address.port}",
+                    identifier = "fleet.user",
+                    password = "okpass"
+                ).getOrThrow()
+                assertTrue(gsOk.apiHash.startsWith(com.example.data.GpswoxApiClient.GPSSERVER_TOKEN_PREFIX))
+                val gsVehicles = client.getDevices(gsOk.resolvedGatewayUrl, gsOk.apiHash).getOrThrow()
+                assertEquals(1, gsVehicles.size)
+                assertEquals("Fleet Car 1", gsVehicles.first().name)
+                assertEquals(48, gsVehicles.first().speedKmh)
+
+                val gsWrong = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${gpsServerNet.address.port}",
+                    identifier = "fleet.user",
+                    password = "bad"
+                )
+                assertTrue(gsWrong.isFailure)
+                assertFalse(gsWrong.exceptionOrNull() is com.example.data.GpswoxApiClient.WebPortalRequiredException)
+
+                val jtOk = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${jsonTraccarServer.address.port}",
+                    identifier = "jt",
+                    password = "jpw"
+                ).getOrThrow()
+                assertEquals("${com.example.data.GpswoxApiClient.TRACCAR_TOKEN_PREFIX}jt_tok_123", jtOk.apiHash)
+
+                val ckOk = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${cookieWebServer.address.port}",
+                    identifier = "custom1",
+                    password = "pw1"
+                ).getOrThrow()
+                assertTrue(ckOk.apiHash.startsWith(com.example.data.GpswoxApiClient.WEB_COOKIE_SESSION_PREFIX))
+                val ckVehicles = client.getDevices(ckOk.resolvedGatewayUrl, ckOk.apiHash).getOrThrow()
+                assertEquals(1, ckVehicles.size)
+                assertEquals("Panel Car", ckVehicles.first().name)
+            }
+        } finally {
+            gpsServerNet.stop(0)
+            jsonTraccarServer.stop(0)
+            cookieWebServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `subpath base url extraction, strict username form with XSRF token, GET fn_objects fallback, and subdomain origin check work cleanly`() {
+        val client = com.example.data.GpswoxApiClient()
+        assertEquals(
+            "https://company.com/gps",
+            client.extractResolvedBaseUrl(okhttp3.HttpUrl.Builder().scheme("https").host("company.com").addPathSegments("gps/login").build())
+        )
+        assertEquals(
+            "https://company.com/vts",
+            client.extractResolvedBaseUrl(okhttp3.HttpUrl.Builder().scheme("https").host("company.com").addPathSegments("vts/func/fn_connect.php").build())
+        )
+        assertEquals(
+            "https://gps.example.com",
+            client.extractResolvedBaseUrl(okhttp3.HttpUrl.Builder().scheme("https").host("gps.example.com").addPathSegments("login").build())
+        )
+
+        assertTrue(com.example.ui.screens.isSamePortalOrigin("https://panel.example.com/login", "https://gps.example.com"))
+        assertTrue(com.example.ui.screens.isSamePortalOrigin("https://gps.example.com/dashboard", "https://gps.example.com"))
+        assertFalse(com.example.ui.screens.isSamePortalOrigin("https://untrusted-site.com/login", "https://gps.example.com"))
+
+        // Server that rejects any extra `email` field when form uses `username`, requires decoded X-XSRF-TOKEN,
+        // and accepts GPS-Server.net GET fallback on /func/fn_objects.php
+        val strictServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        strictServer.createContext("/login") { ex ->
+            if (ex.requestMethod == "GET") {
+                ex.responseHeaders.add("Set-Cookie", "XSRF-TOKEN=abc%2B123; Path=/")
+                val html = """<html><form action="/login" method="POST"><input type="text" name="username"><input type="password" name="password"></form></html>""".toByteArray()
+                ex.sendResponseHeaders(200, html.size.toLong())
+                ex.responseBody.use { it.write(html) }
+            } else {
+                val xsrf = ex.requestHeaders.getFirst("X-XSRF-TOKEN").orEmpty()
+                val body = ex.requestBody.bufferedReader().readText()
+                val hasEmailParam = body.split("&").any { it.startsWith("email=") }
+                if (!hasEmailParam && xsrf == "abc+123" && body.contains("username=fleet.user") && body.contains("password=secret")) {
+                    ex.responseHeaders.add("Set-Cookie", "laravel_session=strict_sess_1; Path=/")
+                    val bytes = """<html><body>Dashboard Logged In</body></html>""".toByteArray()
+                    ex.sendResponseHeaders(200, bytes.size.toLong())
+                    ex.responseBody.use { it.write(bytes) }
+                } else {
+                    val bytes = """{"message":"The email must be a valid email address."}""".toByteArray()
+                    ex.sendResponseHeaders(422, bytes.size.toLong())
+                    ex.responseBody.use { it.write(bytes) }
+                }
+            }
+        }
+        strictServer.createContext("/func/fn_objects.php") { ex ->
+            ex.requestBody.readBytes()
+            val cookie = ex.requestHeaders.getFirst("Cookie").orEmpty()
+            if (!cookie.contains("strict_sess_1")) {
+                ex.sendResponseHeaders(401, -1)
+                ex.close()
+                return@createContext
+            }
+            if (ex.requestMethod == "POST") {
+                ex.sendResponseHeaders(405, -1)
+                ex.close()
+                return@createContext
+            }
+            val json = """{"889900112233445":{"imei":"889900112233445","name":"FleetUser-Car","plate_number":"DM-KHA-555","conn":"1","active":"true","d":{"dt_tracker":"2026-12-23 13:00:00","lat":23.79,"lng":90.41,"angle":90,"speed":52,"params":{"acc":"1"}}}}"""
+            val bytes = json.toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        strictServer.start()
+
+        try {
+            kotlinx.coroutines.runBlocking {
+                val res = client.loginWithResolvedGateway(
+                    gatewayUrl = "http://127.0.0.1:${strictServer.address.port}",
+                    identifier = "fleet.user",
+                    password = "secret"
+                ).getOrThrow()
+                assertTrue(res.apiHash.startsWith(com.example.data.GpswoxApiClient.GPSSERVER_TOKEN_PREFIX))
+                val fleet = client.getDevices(res.resolvedGatewayUrl, res.apiHash).getOrThrow()
+                assertEquals(1, fleet.size)
+                assertEquals("FleetUser-Car", fleet.first().name)
+                assertEquals(52, fleet.first().speedKmh)
+            }
+        } finally {
+            strictServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `js eval decoding, flexible device schemas, endpoint fallbacks, compact d array, and custom endpoint replay work cleanly`() {
+        // 1. Chromium evaluateJavascript escapes '/' as '\/' in URLs and bcrypt hashes
+        val escapedEval = "\"https:\\/\\/gps.example.com||\$2y\$10\$abc\\/def\""
+        assertEquals(
+            "https://gps.example.com||\$2y\$10\$abc/def",
+            com.example.ui.screens.decodeJsEvalString(escapedEval)
+        )
+
+        val client = com.example.data.GpswoxApiClient()
+
+        // 2. Nested wrappers, device_id / object_id, position / gps sub-objects, and ID-keyed maps
+        val nestedVehiclesJson = """
+            {"data":{"vehicles":[{
+                "device_id":91,
+                "title":"Fleet Truck",
+                "position":{"lat":23.81,"lng":90.41,"speed":44,"course":180,"address":"Banani Road 11, Dhaka"},
+                "online":"1"
+            }]}}
+        """.trimIndent()
+        val nestedList = client.parseDevicesResponse(nestedVehiclesJson)
+        assertEquals(1, nestedList.size)
+        assertEquals(91L, nestedList[0].id)
+        assertEquals("Fleet Truck", nestedList[0].name)
+        assertEquals(23.81, nestedList[0].latitude, 0.0001)
+        assertEquals(44, nestedList[0].speedKmh)
+
+        val keyedMapJson = """
+            {"items":{"458":{"name":"Keyed Van","lat":23.83,"lng":90.43,"speed":25,"online":"online"}}}
+        """.trimIndent()
+        val keyedList = client.parseDevicesResponse(keyedMapJson)
+        assertEquals(1, keyedList.size)
+        assertEquals(458L, keyedList[0].id)
+        assertEquals("Keyed Van", keyedList[0].name)
+
+        // 3. Fallback from /api/get_devices (404) -> /objects/items (cookie) and Bearer -> /api/v1/devices
+        val objectsItemsServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        objectsItemsServer.createContext("/api/get_devices") { ex ->
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+        }
+        objectsItemsServer.createContext("/objects/items") { ex ->
+            val bytes = """[{"title":"Fleet","items":[{"id":801,"name":"FleetUser-WebCar","lat":23.77,"lng":90.38,"speed":38,"online":"online"}]}]""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        objectsItemsServer.start()
+
+        val bearerServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        bearerServer.createContext("/api/get_devices") { ex ->
+            val bytes = "[]".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        bearerServer.createContext("/objects/items") { ex ->
+            ex.sendResponseHeaders(404, -1)
+            ex.close()
+        }
+        bearerServer.createContext("/api/v1/devices") { ex ->
+            val auth = ex.requestHeaders.getFirst("Authorization").orEmpty()
+            if (auth == "Bearer tok_fleet_user") {
+                val bytes = """{"vehicles":[{"object_id":902,"label":"Fleet Bearer SUV","gps":{"latitude":23.85,"longitude":90.40,"spd":61}}]}""".toByteArray()
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            } else {
+                ex.sendResponseHeaders(401, -1)
+                ex.close()
+            }
+        }
+        bearerServer.start()
+
+        // 4. Compact GPS-Server.net "d" array + wrapped "objects" & observed custom_endpoint POST replay
+        val compactGpsServer = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        compactGpsServer.createContext("/func/fn_connect.php") { ex ->
+            ex.requestBody.readBytes()
+            ex.responseHeaders.add("Set-Cookie", "PHPSESSID=compact1; Path=/")
+            val bytes = "LOGIN_TRACKING".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        compactGpsServer.createContext("/func/fn_objects.php") { ex ->
+            ex.requestBody.readBytes()
+            val bytes = """{"objects":{"359123456789012":{"imei":"359123456789012","name":"Compact Array Bus","conn":"1","active":"true","d":["2026-12-23 13:00:00","2026-12-23 13:00:05",23.75,90.39,10,135,58]}}}""".toByteArray()
+            ex.sendResponseHeaders(200, bytes.size.toLong())
+            ex.responseBody.use { it.write(bytes) }
+        }
+        compactGpsServer.createContext("/custom/fleet/live") { ex ->
+            val body = ex.requestBody.bufferedReader().readText()
+            if (ex.requestMethod == "POST" && body.contains("action=all")) {
+                val bytes = """{"result":{"rows":[{"device_id":999,"vehicle_name":"Custom Replay Car","lat":23.91,"lng":90.45,"speed":72}]}}""".toByteArray()
+                ex.sendResponseHeaders(200, bytes.size.toLong())
+                ex.responseBody.use { it.write(bytes) }
+            } else {
+                ex.sendResponseHeaders(400, -1)
+                ex.close()
+            }
+        }
+        compactGpsServer.start()
+
+        try {
+            kotlinx.coroutines.runBlocking {
+                val objBase = "http://127.0.0.1:${objectsItemsServer.address.port}"
+                val objCars = client.getDevices(objBase, "${com.example.data.GpswoxApiClient.WEB_COOKIE_SESSION_PREFIX}active").getOrThrow()
+                assertEquals(1, objCars.size)
+                assertEquals("FleetUser-WebCar", objCars[0].name)
+
+                val bearerBase = "http://127.0.0.1:${bearerServer.address.port}"
+                val bearerCars = client.getDevices(bearerBase, "tok_fleet_user").getOrThrow()
+                assertEquals(1, bearerCars.size)
+                assertEquals(902L, bearerCars[0].id)
+                assertEquals("Fleet Bearer SUV", bearerCars[0].name)
+                assertEquals(61, bearerCars[0].speedKmh)
+
+                val gsBase = "http://127.0.0.1:${compactGpsServer.address.port}"
+                val gsLogin = client.loginWithResolvedGateway(gsBase, "fleet.user", "pw").getOrThrow()
+                val gsCars = client.getDevices(gsLogin.resolvedGatewayUrl, gsLogin.apiHash).getOrThrow()
+                assertEquals(1, gsCars.size)
+                assertEquals("Compact Array Bus", gsCars[0].name)
+                assertEquals(58, gsCars[0].speedKmh)
+                assertEquals(23.75, gsCars[0].latitude, 0.0001)
+
+                val customSpecJson = """{"url":"$gsBase/custom/fleet/live","method":"POST","body":"action=all","contentType":"application/x-www-form-urlencoded","auth":""}"""
+                val b64 = android.util.Base64.encodeToString(customSpecJson.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                val customCars = client.getDevices(gsBase, "${com.example.data.GpswoxApiClient.CUSTOM_ENDPOINT_PREFIX}$b64").getOrThrow()
+                assertEquals(1, customCars.size)
+                assertEquals("Custom Replay Car", customCars[0].name)
+                assertEquals(72, customCars[0].speedKmh)
+
+                // Cross-origin custom endpoint must be rejected
+                val crossSpecJson = """{"url":"https://evil.example.com/fleet","method":"GET","body":"","contentType":"","auth":""}"""
+                val crossB64 = android.util.Base64.encodeToString(crossSpecJson.toByteArray(Charsets.UTF_8), android.util.Base64.NO_WRAP)
+                val crossResult = client.getDevices("https://gps.example.com", "${com.example.data.GpswoxApiClient.CUSTOM_ENDPOINT_PREFIX}$crossB64")
+                assertTrue(crossResult.isFailure)
+            }
+        } finally {
+            objectsItemsServer.stop(0)
+            bearerServer.stop(0)
+            compactGpsServer.stop(0)
+        }
+    }
+
+    @Test
+    fun `removed azantechltd server link is purged from startup cache and saved accounts restoring default portal`() {
+        val removedUrl = "https://gps." + "azantechltd.com"
+        assertTrue(PortalPreferencesRepository.isRemovedServerUrl(removedUrl))
+        assertTrue(PortalPreferencesRepository.isRemovedServerUrl("azantechltd.com/login"))
+        assertFalse(PortalPreferencesRepository.isRemovedServerUrl(PRIMARY_PORTAL_URL))
+
+        val context = ApplicationProvider.getApplicationContext<android.content.Context>()
+        val cache = com.example.data.FleetStartupCache(context)
+        val accountsJson = org.json.JSONArray().apply {
+            put(org.json.JSONObject().apply {
+                put("email", "removed.user")
+                put("password", "pass1")
+                put("gatewayUrl", removedUrl)
+                put("lastUsedMillis", 200L)
+            })
+            put(org.json.JSONObject().apply {
+                put("email", "01771777389")
+                put("password", "pass2")
+                put("gatewayUrl", PRIMARY_PORTAL_URL)
+                put("lastUsedMillis", 100L)
+            })
+        }.toString()
+        context.getSharedPreferences("vipgps_fast_cache", android.content.Context.MODE_PRIVATE)
+            .edit()
+            .putString("gateway_url", removedUrl)
+            .putString("saved_email", "removed.user")
+            .putString("user_api_hash", "legacy_hash")
+            .putString("saved_accounts_json", accountsJson)
+            .commit()
+
+        val recovered = cache.loadInitialPreferences()
+        assertEquals(PRIMARY_PORTAL_URL, recovered.gatewayUrl)
+        assertEquals(PRIMARY_PORTAL_URL, recovered.activePortalUrl)
+        assertEquals("", recovered.savedEmail)
+        assertEquals(null, recovered.userApiHash)
+        assertEquals(1, recovered.savedAccounts.size)
+        assertEquals("01771777389", recovered.savedAccounts.first().email)
+        assertEquals(PRIMARY_PORTAL_URL, recovered.savedAccounts.first().gatewayUrl)
+    }
+}
+
+
+
+

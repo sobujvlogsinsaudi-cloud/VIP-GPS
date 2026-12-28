@@ -1,0 +1,6 @@
+{
+  "name": "VIP GPS",
+  "description": "Android client for MoveOn GPS (https://moveongps.com) with live portal browsing, persistent sessions, saved portal bookmarks, and real-time device GPS telemetry.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

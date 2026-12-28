@@ -1,0 +1,186 @@
+<resources>
+    <string name="app_name">VIP GPS</string>
+
+    <!-- Login Screen -->
+    <string name="login_brand_title">VIP GPS</string>
+    <string name="brand_scrutiny_subtitle">Global Track Scrutiny</string>
+    <string name="login_brand_subtitle">Server Fleet &amp; Vehicle Telemetry</string>
+    <string name="login_gateway_label">Server Link (Optional)</string>
+    <string name="login_gateway_hint">https://moveongps.com</string>
+    <string name="login_add_server_optional">Add Server Link (Optional)</string>
+    <string name="login_server_optional_helper">Leave empty to sign in with the default server.</string>
+    <string name="login_saved_accounts">Saved Login IDs</string>
+    <string name="login_remove_saved_account">Remove saved ID</string>
+    <string name="login_email_label">User ID / Phone Number / Gmail</string>
+    <string name="login_email_hint">Enter User ID, Phone Number, or Gmail</string>
+    <string name="login_password_label">Password</string>
+    <string name="login_remember_me">Remember Me</string>
+    <string name="login_forgot_password">Forgot Password?</string>
+    <string name="login_sign_in">SIGN IN</string>
+    <string name="login_signing_in">SIGNING IN…</string>
+    <string name="login_demo_button">TRY LIVE DEMO</string>
+    <string name="demo_mode_badge">DEMO MODE • Sample Preview</string>
+    <string name="demo_exit_to_login">Sign In</string>
+    <string name="login_open_web_portal">Open Web Portal</string>
+    <string name="login_web_badge">VIP GPS</string>
+    <string name="login_show_password">Show password</string>
+    <string name="login_hide_password">Hide password</string>
+    <string name="login_error_empty_fields">Enter your User ID / Phone Number / Gmail and Password to sign in.</string>
+    <string name="login_error_invalid_gateway">Enter a valid Server Link (e.g. https://moveongps.com).</string>
+    <string name="login_theme_auto">Auto Video</string>
+    <string name="login_theme_night_city">Night City</string>
+    <string name="login_theme_shapla_dhaka">Shapla Chattar, Dhaka</string>
+    <string name="login_theme_live_gps">LIVE GPS</string>
+
+    <!-- 5-Tab Bottom Navigation -->
+    <string name="nav_home">Dashboard</string>
+    <string name="nav_map">Map</string>
+    <string name="nav_vehicles">Vehicles</string>
+    <string name="nav_alerts">Alerts</string>
+    <string name="nav_more">More</string>
+
+    <!-- Vehicles Dashboard (Image 1 Style) -->
+    <string name="brand_tagline">Any Vehicle Any Country</string>
+    <string name="search_vehicles_hint">Search name or plate</string>
+    <string name="filter_all">All</string>
+    <string name="filter_moving">Moving</string>
+    <string name="filter_idle">Idle</string>
+    <string name="filter_stopped">Stopped</string>
+    <string name="filter_offline">Offline</string>
+    <string name="filter_expired">Expired</string>
+    <string name="filter_inactive">Inactive</string>
+    <string name="ignition_on">Ignition:\nOn</string>
+    <string name="ignition_off">Ignition:\nOff</string>
+    <string name="today_mileage">Today Mileage</string>
+    <string name="total_kilometer">Total Kilometer</string>
+    <string name="action_live_track">Live Track</string>
+    <string name="action_playback">Playback</string>
+    <string name="action_pay_bill">Pay Bill</string>
+    <string name="action_support">Support</string>
+    <string name="expires_prefix">Expires</string>
+    <string name="vehicles_empty_title">No vehicles match your filter</string>
+    <string name="vehicles_empty_subtitle">Pull or tap refresh to sync live vehicles from your VIP GPS account.</string>
+    <string name="vehicles_refresh">Refresh Fleet</string>
+    <string name="vehicles_loading">Syncing fleet telemetry…</string>
+    <string name="playback_title">Route Playback</string>
+    <string name="playback_loading">Loading today\'s route history…</string>
+    <string name="playback_empty">No route history points recorded for today.</string>
+    <string name="playback_points_label">Track Points</string>
+    <string name="playback_distance_label">Distance</string>
+    <string name="playback_top_speed_label">Top Speed</string>
+    <string name="playback_engine_run_en">Engine run</string>
+    <string name="playback_engine_run_bn">ইঞ্জিন রান</string>
+    <string name="vehicle_location_resolving_en">Finding road &amp; area name…</string>
+    <string name="vehicle_location_resolving_bn">রোড ও এলাকার নাম খোঁজা হচ্ছে…</string>
+    <string name="vehicle_location_unavailable_en">Location unavailable</string>
+    <string name="vehicle_location_unavailable_bn">লোকেশন পাওয়া যায়নি</string>
+    <string name="close">Close</string>
+
+    <!-- Map Tab & Portal WebView -->
+    <string name="map_mode_fleet">Fleet Map</string>
+    <string name="map_mode_portal">Web Portal</string>
+    <string name="portal_default_title">VIP GPS Portal</string>
+    <string name="portal_back">Back</string>
+    <string name="portal_forward">Forward</string>
+    <string name="portal_refresh">Refresh</string>
+    <string name="portal_more">More options</string>
+    <string name="portal_fullscreen_enter">Fullscreen</string>
+    <string name="portal_fullscreen_exit">Exit Fullscreen</string>
+    <string name="portal_open_external">Open in Browser</string>
+    <string name="portal_copy_url">Copy Link</string>
+    <string name="portal_home">Portal Home</string>
+    <string name="portal_desktop_mode">Desktop View</string>
+    <string name="portal_secure_connection">Secure HTTPS connection</string>
+    <string name="portal_unsecure_connection">Unencrypted connection</string>
+    <string name="portal_offline_banner">You are offline. Reconnect to load live portal data.</string>
+    <string name="portal_error_title">Unable to reach VIP GPS</string>
+    <string name="portal_error_subtitle">Check your mobile data or Wi-Fi connection and try reloading the portal.</string>
+    <string name="portal_retry">Retry Connection</string>
+    <string name="portal_switch_to_gps">Open Device GPS</string>
+
+    <!-- Alerts Tab -->
+    <string name="alerts_title">Fleet Alerts</string>
+    <string name="alerts_subtitle">Live events from your VIP GPS server</string>
+    <string name="alerts_empty_title">No recent alerts</string>
+    <string name="alerts_empty_subtitle">Speeding, ignition, geofence, and offline alerts will appear here.</string>
+
+    <!-- Home Tab -->
+    <string name="home_welcome_title">Fleet Command Center</string>
+    <string name="home_open_portal">Open Full Web Portal</string>
+    <string name="home_open_device_gps">Device GPS Telemetry</string>
+
+    <!-- Device GPS Screen -->
+    <string name="gps_screen_title">Device Telemetry</string>
+    <string name="gps_screen_subtitle">Live on-device satellite coordinates &amp; compass</string>
+    <string name="gps_permission_title">Device Location Access</string>
+    <string name="gps_permission_description">Grant location access to view your device\'s live GPS coordinates, speed, altitude, and compass heading alongside the VIP GPS portal.</string>
+    <string name="gps_permission_grant">Enable Device GPS</string>
+    <string name="gps_permission_denied">Location permission was denied. Enable it in Android Settings or tap below to retry.</string>
+    <string name="gps_waiting_fix">Acquiring satellite fix…</string>
+    <string name="gps_paused">GPS tracking paused</string>
+    <string name="gps_resume">Start Tracking</string>
+    <string name="gps_pause">Pause Tracking</string>
+    <string name="gps_latitude">Latitude</string>
+    <string name="gps_longitude">Longitude</string>
+    <string name="gps_altitude">Altitude</string>
+    <string name="gps_speed">Speed</string>
+    <string name="gps_accuracy">Accuracy</string>
+    <string name="gps_heading">Heading</string>
+    <string name="gps_provider">Source</string>
+    <string name="gps_copy_coords">Copy</string>
+    <string name="gps_share_coords">Share</string>
+    <string name="gps_open_maps">Maps</string>
+    <string name="gps_coords_copied">Coordinates copied to clipboard</string>
+
+    <!-- More / Settings Screen -->
+    <string name="settings_title">Account &amp; Preferences</string>
+    <string name="settings_account_section">Active Session</string>
+    <string name="settings_sign_out">Sign Out</string>
+    <string name="settings_endpoints_section">Saved Portal Endpoints</string>
+    <string name="settings_add_endpoint">Add Portal</string>
+    <string name="settings_primary_badge">Primary</string>
+    <string name="settings_open_endpoint">Open</string>
+    <string name="settings_delete_endpoint">Remove portal</string>
+    <string name="settings_prefs_section">Portal Browser Preferences</string>
+    <string name="settings_pref_desktop">Desktop Mode</string>
+    <string name="settings_pref_desktop_desc">Request full desktop layout from VIP GPS</string>
+    <string name="settings_pref_cookies">Keep Session Signed In</string>
+    <string name="settings_pref_cookies_desc">Persist portal login cookies across app launches</string>
+    <string name="settings_pref_fullscreen">Fullscreen Portal</string>
+    <string name="settings_pref_fullscreen_desc">Hide top toolbar while viewing maps</string>
+    <string name="settings_pref_keep_screen_on">Keep Screen On</string>
+    <string name="settings_pref_keep_screen_on_desc">Prevent display sleep during active monitoring</string>
+    <string name="settings_clear_cache">Clear Cache &amp; Cookies</string>
+    <string name="settings_clear_cache_desc">Remove stored portal cache and sign-in cookies</string>
+    <string name="settings_cache_cleared">Portal cache and cookies cleared</string>
+
+    <!-- Dialogs -->
+    <string name="dialog_add_portal_title">Add Portal Endpoint</string>
+    <string name="dialog_portal_name_label">Portal Name</string>
+    <string name="dialog_portal_url_label">Portal URL (https://…)</string>
+    <string name="dialog_cancel">Cancel</string>
+    <string name="dialog_save">Save Portal</string>
+    <string name="dialog_invalid_url">Enter a valid http:// or https:// URL</string>
+    <string name="url_copied">Portal link copied</string>
+
+    <!-- Optional Google Cloud Sync -->
+    <string name="auth_title">VIP GPS Cloud Sync</string>
+    <string name="auth_subtitle">Connect Google to optionally back up your GPS checkpoints and server links.</string>
+    <string name="auth_google_button">Connect Google Cloud Sync</string>
+    <string name="auth_google_signing_in">Connecting Google Account…</string>
+    <string name="auth_google_sign_out">Disconnect Google Sync</string>
+    <string name="auth_google_account_label">Cloud Account</string>
+    <string name="auth_google_local_mode">Saved locally on device (Google sync optional)</string>
+    <string name="gps_disabled_title">Device Location Is Off</string>
+    <string name="gps_disabled_description">Turn on your phone\'s Location (GPS) service in Android Settings to acquire live satellite fixes.</string>
+    <string name="gps_open_settings">Open Location Settings</string>
+    <string name="gps_retry_fix">Retry GPS</string>
+    <string name="gps_save_checkpoint">Save Checkpoint</string>
+    <string name="gps_saving_checkpoint">Saving…</string>
+    <string name="gps_auto_sync_title">Auto-Save Checkpoints</string>
+    <string name="gps_auto_sync_desc">Log new GPS checkpoints automatically (syncs to cloud if connected)</string>
+    <string name="gps_cloud_history_title">Saved GPS Checkpoints</string>
+    <string name="gps_cloud_history_empty">No checkpoints saved yet. Tap Save Checkpoint above to record your location.</string>
+    <string name="gps_checkpoint_saved">GPS checkpoint saved</string>
+    <string name="gps_checkpoint_deleted">Checkpoint deleted</string>
+</resources>

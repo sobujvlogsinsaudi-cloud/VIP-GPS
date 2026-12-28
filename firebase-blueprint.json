@@ -1,0 +1,347 @@
+{
+  "entities": {
+    "UserTrackerConfig": {
+      "title": "UserTrackerConfig",
+      "description": "User-scoped gateway, app preferences, alert toggles, and GPS auto-sync configuration.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Authenticated Firebase user UID."
+        },
+        "gatewayUrl": {
+          "type": "string",
+          "description": "Active GPSWOX server gateway URL."
+        },
+        "autoSyncGps": {
+          "type": "boolean",
+          "description": "Whether live device GPS fixes automatically log to Firestore."
+        },
+        "themeMode": {
+          "type": "string",
+          "enum": ["Dark", "Light"],
+          "description": "Display theme preference."
+        },
+        "appLanguage": {
+          "type": "string",
+          "enum": ["English", "বাংলা"],
+          "description": "Selected app language."
+        },
+        "distanceUnit": {
+          "type": "string",
+          "enum": ["Metric", "Imperial"],
+          "description": "Distance and speed unit."
+        },
+        "billingCurrency": {
+          "type": "string",
+          "enum": ["BDT", "USD", "INR", "SAR"],
+          "description": "Preferred billing currency."
+        },
+        "pushAlertsEnabled": {
+          "type": "boolean",
+          "description": "Whether system push alerts are enabled."
+        },
+        "idleAlertsEnabled": {
+          "type": "boolean",
+          "description": "Whether idle engine alerts are enabled."
+        },
+        "overspeedWarningEnabled": {
+          "type": "boolean",
+          "description": "Whether global overspeed warnings are enabled."
+        },
+        "voiceAlertsEnabled": {
+          "type": "boolean",
+          "description": "Whether Bangla voice alerts are enabled."
+        },
+        "voiceVolume": {
+          "type": "number",
+          "description": "Female voice announcement volume scalar (0.0 to 1.0)."
+        },
+        "voiceLanguage": {
+          "type": "string",
+          "enum": ["Auto", "English", "বাংলা"],
+          "description": "Preferred female voice language mode."
+        },
+        "fcmToken": {
+          "type": "string",
+          "description": "Device Firebase Cloud Messaging registration token."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when config was created (clients must write FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when config was updated (clients must write FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["userId", "gatewayUrl", "autoSyncGps", "createdAt", "updatedAt"]
+    },
+    "SavedPortal": {
+      "title": "SavedPortal",
+      "description": "A user-saved GPSWOX portal endpoint.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase user UID."
+        },
+        "name": {
+          "type": "string",
+          "description": "Display label for the portal endpoint."
+        },
+        "url": {
+          "type": "string",
+          "description": "Portal HTTPS/HTTP URL."
+        },
+        "primary": {
+          "type": "boolean",
+          "description": "Whether this is the user's primary portal."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": ["userId", "name", "url", "primary", "createdAt", "updatedAt"]
+    },
+    "VehicleCloudConfig": {
+      "title": "VehicleCloudConfig",
+      "description": "Per-vehicle notification rules and custom display/odometer overrides synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase user UID."
+        },
+        "deviceId": {
+          "type": "integer",
+          "description": "GPSWOX numeric vehicle device ID."
+        },
+        "notificationsEnabled": {
+          "type": "boolean",
+          "description": "Whether push & voice alerts are enabled for this vehicle."
+        },
+        "speedLimitKmh": {
+          "type": "integer",
+          "description": "Custom speed threshold in km/h (0 uses global default)."
+        },
+        "engineOnOffAlert": {
+          "type": "boolean",
+          "description": "Whether engine ON/OFF alerts are active for this vehicle."
+        },
+        "parkingModeEnabled": {
+          "type": "boolean",
+          "description": "Whether anti-theft parking mode alert is enabled."
+        },
+        "customName": {
+          "type": "string",
+          "description": "Optional custom vehicle display name."
+        },
+        "iconTypeKey": {
+          "type": "string",
+          "description": "Optional vehicle sprite key."
+        },
+        "customOdometerKm": {
+          "type": "number",
+          "description": "Optional custom odometer reading in km."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp."
+        }
+      },
+      "required": [
+        "userId",
+        "deviceId",
+        "notificationsEnabled",
+        "speedLimitKmh",
+        "engineOnOffAlert",
+        "parkingModeEnabled",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "GpsTrackLog": {
+      "title": "GpsTrackLog",
+      "description": "A recorded on-device GPS telemetry checkpoint synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": {
+          "type": "string",
+          "description": "Owner Firebase user UID."
+        },
+        "label": {
+          "type": "string",
+          "description": "Human-readable checkpoint or trip label."
+        },
+        "latitude": {
+          "type": "number",
+          "description": "WGS84 latitude in degrees."
+        },
+        "longitude": {
+          "type": "number",
+          "description": "WGS84 longitude in degrees."
+        },
+        "speedKmh": {
+          "type": "number",
+          "description": "Ground speed in km/h."
+        },
+        "bearingDegrees": {
+          "type": "number",
+          "description": "Heading bearing in degrees."
+        },
+        "accuracyMeters": {
+          "type": "number",
+          "description": "Horizontal accuracy radius in meters."
+        },
+        "provider": {
+          "type": "string",
+          "description": "Location provider name (e.g., fused, gps)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when checkpoint was logged."
+        }
+      },
+      "required": [
+        "userId",
+        "label",
+        "latitude",
+        "longitude",
+        "speedKmh",
+        "bearingDegrees",
+        "accuracyMeters",
+        "provider",
+        "createdAt"
+      ]
+    },
+    "NotificationHistoryCloudRecord": {
+      "title": "NotificationHistoryCloudRecord",
+      "description": "Delivered or retried push/voice vehicle alert record synced to Firestore.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string", "description": "Owner Firebase user UID." },
+        "vehicleId": { "type": "integer", "description": "Vehicle device ID (0 for general alert)." },
+        "vehicleName": { "type": "string", "description": "Vehicle display name or registration number." },
+        "plateNumber": { "type": "string", "description": "Vehicle plate number." },
+        "eventType": { "type": "string", "description": "Alert event type code." },
+        "title": { "type": "string", "description": "Notification title." },
+        "message": { "type": "string", "description": "Notification body text." },
+        "spokenText": { "type": "string", "description": "Full spoken female voice alert text." },
+        "speedKmh": { "type": "integer", "description": "Vehicle speed in km/h at event time." },
+        "address": { "type": "string", "description": "Location and address details." },
+        "directionLabel": { "type": "string", "description": "Direction of travel label." },
+        "engineLabel": { "type": "string", "description": "Engine ON/OFF label." },
+        "motionLabel": { "type": "string", "description": "Moving/Stopped/Idling status label." },
+        "eventTimeMillis": { "type": "integer", "description": "Client epoch timestamp in milliseconds." },
+        "source": { "type": "string", "description": "Delivery source (local_monitor, fcm, retry_worker)." },
+        "pushDelivered": { "type": "boolean", "description": "Whether system push notification succeeded." },
+        "voiceDelivered": { "type": "boolean", "description": "Whether female voice announcement succeeded." },
+        "retryCount": { "type": "integer", "description": "Retry attempt counter." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server creation timestamp." }
+      },
+      "required": [
+        "userId",
+        "vehicleId",
+        "vehicleName",
+        "eventType",
+        "title",
+        "message",
+        "eventTimeMillis",
+        "source",
+        "pushDelivered",
+        "voiceDelivered",
+        "retryCount",
+        "createdAt"
+      ]
+    },
+    "GlobalNoticeConfig": {
+      "title": "GlobalNoticeConfig",
+      "description": "App-wide owner-managed homepage slider banner images and maintenance/announcement headline displayed across all users.",
+      "type": "object",
+      "properties": {
+        "ownerUid": {
+          "type": "string",
+          "description": "Firebase UID of the owner/admin who initialized the global configuration."
+        },
+        "headlineText": {
+          "type": "string",
+          "description": "Announcement or server maintenance headline text shown to all users."
+        },
+        "headlineActive": {
+          "type": "boolean",
+          "description": "Whether the headline notice banner is actively displayed."
+        },
+        "slide1Image": {
+          "type": "string",
+          "description": "Optional custom homepage banner image 1 (HTTPS URL or compressed data:image/*;base64 URI)."
+        },
+        "slide2Image": {
+          "type": "string",
+          "description": "Optional custom homepage banner image 2 (HTTPS URL or compressed data:image/*;base64 URI)."
+        },
+        "slide3Image": {
+          "type": "string",
+          "description": "Optional custom homepage banner image 3 (HTTPS URL or compressed data:image/*;base64 URI)."
+        },
+        "slide4Image": {
+          "type": "string",
+          "description": "Optional custom homepage banner image 4 (HTTPS URL or compressed data:image/*;base64 URI)."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server creation timestamp (clients must write FieldValue.serverTimestamp())."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server update timestamp (clients must write FieldValue.serverTimestamp())."
+        }
+      },
+      "required": ["ownerUid", "headlineText", "headlineActive", "createdAt", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserTrackerConfig" },
+      "description": "Per-user GPS tracker, app preferences, and gateway configuration."
+    },
+    "/users/{userId}/bookmarks/{bookmarkId}": {
+      "schema": { "$ref": "#/entities/SavedPortal" },
+      "description": "Per-user saved GPS portal endpoints."
+    },
+    "/users/{userId}/vehicleConfigs/{vehicleConfigId}": {
+      "schema": { "$ref": "#/entities/VehicleCloudConfig" },
+      "description": "Per-user per-vehicle alert rules and display overrides."
+    },
+    "/users/{userId}/gpsLogs/{logId}": {
+      "schema": { "$ref": "#/entities/GpsTrackLog" },
+      "description": "Per-user recorded device GPS telemetry checkpoints."
+    },
+    "/users/{userId}/notificationHistory/{historyId}": {
+      "schema": { "$ref": "#/entities/NotificationHistoryCloudRecord" },
+      "description": "Per-user push and voice notification delivery history."
+    },
+    "/appConfig/{configId}": {
+      "schema": { "$ref": "#/entities/GlobalNoticeConfig" },
+      "description": "Global non-PII admin announcement and maintenance headline notice configuration."
+    }
+  }
+}
