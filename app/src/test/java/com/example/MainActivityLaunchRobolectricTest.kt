@@ -2417,6 +2417,35 @@ class MainActivityLaunchRobolectricTest {
     }
 
     @Test
+    fun `paymentCheckoutDialog shows Global Track Security gateway branding and retry action`() {
+        var retriedCount = 0
+        val vehicles = listOf(sampleVehicles().first())
+        composeRule.setContent {
+            MoveOnGpsTheme {
+                com.example.ui.screens.PaymentCheckoutDialog(
+                    state = com.example.ui.PaymentCheckoutState.Unavailable(
+                        message = "Gateway unavailable",
+                        vehicles = vehicles,
+                        periodMonths = 12
+                    ),
+                    isBangla = true,
+                    isDarkTheme = false,
+                    onRetry = { _, _ -> retriedCount++ },
+                    onGatewayPageError = { _, _, _ -> },
+                    onPaymentCompleted = {},
+                    onShowMessage = {},
+                    onDismiss = {}
+                )
+            }
+        }
+        composeRule.waitForIdle()
+        composeRule.onNodeWithText("Global Track Security • পেমেন্ট গেটওয়ে").assertIsDisplayed()
+        composeRule.onNodeWithTag("payment_checkout_retry_button").performClick()
+        composeRule.waitForIdle()
+        assertEquals(1, retriedCount)
+    }
+
+    @Test
     fun `shareLiveLocationSheet formats Google Maps URL and copies location to clipboard`() {
         val app = ApplicationProvider.getApplicationContext<Application>()
         val target = VehicleLiveShareTarget(

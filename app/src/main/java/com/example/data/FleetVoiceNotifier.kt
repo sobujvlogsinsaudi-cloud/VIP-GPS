@@ -202,8 +202,8 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
         }
         val engine = tts ?: return
         val hasBangla = resolveBestBanglaLocale(engine) != null
-        val bestBnVoice = if (hasBangla) selectPreferredMaleVoice(engine, "bn") else null
-        val hasConfirmedBnMale = bestBnVoice != null && isConfirmedMaleVoiceName(
+        val bestBnVoice = if (hasBangla) selectPreferredFemaleVoice(engine, "bn") else null
+        val hasConfirmedBnFemale = bestBnVoice != null && isConfirmedFemaleVoiceName(
             name = bestBnVoice.name.orEmpty(),
             features = bestBnVoice.features.orEmpty()
         )
@@ -211,14 +211,14 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
         val googleTtsAvailable = runCatching {
             engine.engines.any { it.name == GOOGLE_TTS_ENGINE }
         }.getOrDefault(false)
-        if ((!hasBangla || !hasConfirmedBnMale) &&
+        if ((!hasBangla || !hasConfirmedBnFemale) &&
             !triedGoogleEngineFallback &&
             googleTtsAvailable &&
             activeEnginePkg != GOOGLE_TTS_ENGINE &&
             voiceEnabled
         ) {
             triedGoogleEngineFallback = true
-            Log.i(TAG, "Switching TTS engine from $activeEnginePkg to Google TTS for sweet male Bangla voice")
+            Log.i(TAG, "Switching TTS engine from $activeEnginePkg to Google TTS for sweet female Bangla voice")
             initTtsIfNeeded(
                 forceRecreate = true,
                 preferredEnginePackage = GOOGLE_TTS_ENGINE
@@ -239,8 +239,8 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
             } else {
                 resolveBestBanglaLocale(engine)?.let { engine.language = it }
             }
-            engine.setSpeechRate(SWEET_MALE_SPEECH_RATE)
-            engine.setPitch(if (hasConfirmedBnMale) MALE_CONFIRMED_PITCH else MALE_FALLBACK_PITCH)
+            engine.setSpeechRate(SWEET_FEMALE_SPEECH_RATE)
+            engine.setPitch(if (hasConfirmedBnFemale) FEMALE_CONFIRMED_PITCH else FEMALE_FALLBACK_PITCH)
             engine.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) = Unit
                 override fun onDone(utteranceId: String?) {
@@ -331,7 +331,7 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
         if (shouldSpeakAlert(speakVoiceAlert, voiceEnabled, spokenText)) {
             voiceQueued = true
             if (postedNotification) {
-                // Keep CPU awake across chime stagger so push chime never ducks/clips male TTS speech
+                // Keep CPU awake across chime stagger so push chime never ducks/clips female TTS speech
                 acquireSpeechWakeLock(35_000L)
                 pendingStaggerCount.incrementAndGet()
                 mainHandler.postDelayed({
@@ -430,21 +430,21 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
                 if (usRes >= TextToSpeech.LANG_AVAILABLE) Locale.US else Locale.getDefault()
             }
             val selectedLanguageCode = if (targetLocale.language.equals("bn", ignoreCase = true)) "bn" else "en"
-            val selectedMaleVoice = selectPreferredMaleVoice(engine, selectedLanguageCode)
-            if (selectedMaleVoice != null) {
-                selectedMaleVoice.locale?.let { engine.language = it }
-                val applied = runCatching { engine.setVoice(selectedMaleVoice) == TextToSpeech.SUCCESS }.getOrDefault(false)
+            val selectedFemaleVoice = selectPreferredFemaleVoice(engine, selectedLanguageCode)
+            if (selectedFemaleVoice != null) {
+                selectedFemaleVoice.locale?.let { engine.language = it }
+                val applied = runCatching { engine.setVoice(selectedFemaleVoice) == TextToSpeech.SUCCESS }.getOrDefault(false)
                 if (!applied) {
-                    engine.language = selectedMaleVoice.locale ?: targetLocale
-                    engine.voice = selectedMaleVoice
+                    engine.language = selectedFemaleVoice.locale ?: targetLocale
+                    engine.voice = selectedFemaleVoice
                 }
             } else {
                 engine.language = targetLocale
             }
 
-            val confirmedMale = selectedMaleVoice != null && isConfirmedMaleVoiceName(
-                name = selectedMaleVoice.name.orEmpty(),
-                features = selectedMaleVoice.features.orEmpty()
+            val confirmedFemale = selectedFemaleVoice != null && isConfirmedFemaleVoiceName(
+                name = selectedFemaleVoice.name.orEmpty(),
+                features = selectedFemaleVoice.features.orEmpty()
             )
             engine.setAudioAttributes(
                 AudioAttributes.Builder()
@@ -452,8 +452,8 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
                     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
                     .build()
             )
-            engine.setSpeechRate(SWEET_MALE_SPEECH_RATE)
-            engine.setPitch(if (confirmedMale) MALE_CONFIRMED_PITCH else MALE_FALLBACK_PITCH)
+            engine.setSpeechRate(SWEET_FEMALE_SPEECH_RATE)
+            engine.setPitch(if (confirmedFemale) FEMALE_CONFIRMED_PITCH else FEMALE_FALLBACK_PITCH)
 
             val speechParams = Bundle().apply {
                 putInt(TextToSpeech.Engine.KEY_PARAM_STREAM, AudioManager.STREAM_MUSIC)
@@ -497,15 +497,15 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
     }
 
     private fun resolveBestBanglaLocale(engine: TextToSpeech): Locale? {
-        selectPreferredMaleVoice(engine, "bn")?.let { maleVoice ->
-            if (isConfirmedMaleVoiceName(maleVoice.name.orEmpty(), maleVoice.features.orEmpty())) {
-                maleVoice.locale?.let { return it }
+        selectPreferredFemaleVoice(engine, "bn")?.let { femaleVoice ->
+            if (isConfirmedFemaleVoiceName(femaleVoice.name.orEmpty(), femaleVoice.features.orEmpty())) {
+                femaleVoice.locale?.let { return it }
             }
         }
-        // Check bn-BD before bn-IN when falling back because Google TTS bn-BD defaults to the warm Bangladeshi male voice (ban)
+        // Fallback order: bn-IN hosts Google TTS sweet Bangla female voices (bnf/bnx) by default when explicit voice selection is unavailable
         val candidates = listOf(
-            Locale("bn", "BD"),
             Locale("bn", "IN"),
+            Locale("bn", "BD"),
             Locale("bn")
         )
         for (loc in candidates) {
@@ -517,7 +517,7 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
         return null
     }
 
-    private fun selectPreferredMaleVoice(engine: TextToSpeech, languageCode: String): Voice? {
+    private fun selectPreferredFemaleVoice(engine: TextToSpeech, languageCode: String): Voice? {
         return runCatching {
             val voices = engine.voices ?: return null
             val matching = voices.filter { v ->
@@ -529,7 +529,7 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
             }
             val pool = installed.ifEmpty { matching }
             pool.maxByOrNull { v ->
-                scoreMaleVoiceCandidate(
+                scoreFemaleVoiceCandidate(
                     name = v.name.orEmpty(),
                     localeCountry = v.locale?.country.orEmpty(),
                     features = v.features.orEmpty(),
@@ -669,9 +669,9 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
             }
             val alertsTitle = if (preferBangla) "ভিআইপি জিপিএস গাড়ির অ্যালার্ট" else "VIP GPS Vehicle Alerts"
             val alertsDesc = if (preferBangla) {
-                "গাড়ি চালু, বন্ধ, ওভারস্পিড, জিওফেন্স এবং লোকেশনের জন্য লাইভ পুশ ও ছেলেদের মিষ্টি কণ্ঠে ভয়েস অ্যালার্ট।"
+                "গাড়ি চালু, বন্ধ, ওভারস্পিড, জিওফেন্স এবং লোকেশনের জন্য লাইভ পুশ ও মেয়েদের মিষ্টি কণ্ঠে ভয়েস অ্যালার্ট।"
             } else {
-                "Live sweet male voice and push notifications when vehicles start, stop, overspeed, or trigger events."
+                "Live sweet female voice and push notifications when vehicles start, stop, overspeed, or trigger events."
             }
             val alertsChannel = NotificationChannel(
                 ALERTS_CHANNEL_ID,
@@ -732,9 +732,9 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
         const val ALERTS_CHANNEL_ID = "vip_gps_vehicle_alerts_v2"
         const val BG_MONITOR_CHANNEL_ID = "vip_gps_background_monitor"
 
-        private const val MALE_CONFIRMED_PITCH = 1.01f
-        private const val MALE_FALLBACK_PITCH = 0.86f
-        private const val SWEET_MALE_SPEECH_RATE = 0.90f
+        private const val FEMALE_CONFIRMED_PITCH = 1.04f
+        private const val FEMALE_FALLBACK_PITCH = 1.12f
+        private const val SWEET_FEMALE_SPEECH_RATE = 0.92f
 
         private val FEMALE_VOICE_TOKENS = setOf(
             "female", "woman", "girl", "nabanita", "tanishaa",
@@ -744,6 +744,11 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
             "f0", "f1", "f2", "f3", "wavenet-a", "wavenet-c", "wavenet-e",
             "standard-a", "standard-c", "standard-e", "neural2-a", "neural2-c", "neural2-e"
         )
+        private val SWEET_FEMALE_VOICE_TOKENS = setOf(
+            "bdf", "bnf", "bnx", "bna", "bnc", "nabanita", "tanishaa",
+            "sfg", "tpf", "tpc", "iob", "iog", "kpf",
+            "neural2-a", "neural2-c", "neural2-e", "wavenet-a", "wavenet-c", "wavenet-e"
+        )
         private val MALE_VOICE_TOKENS = setOf(
             "male", "man", "boy", "pradeep", "bashkar",
             "ban", "bnm", "bdm", "bdb", "bnd", "bne",
@@ -751,11 +756,6 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
             "iom", "iol", "tpd", "sfb", "m0", "m1", "m2",
             "wavenet-b", "wavenet-d", "standard-b", "standard-d",
             "neural2-b", "neural2-d"
-        )
-        private val SWEET_MALE_VOICE_TOKENS = setOf(
-            "ban", "bdm", "bdb", "pradeep", "bashkar",
-            "iol", "iom", "tpd", "rjs",
-            "neural2-b", "neural2-d", "wavenet-b", "wavenet-d"
         )
 
         fun shouldSpeakAlert(
@@ -844,7 +844,7 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
                 combined.contains("neural2-d")
         }
 
-        internal fun scoreMaleVoiceCandidate(
+        internal fun scoreFemaleVoiceCandidate(
             name: String,
             localeCountry: String,
             features: Set<String> = emptySet(),
@@ -856,24 +856,24 @@ class FleetVoiceNotifier(context: Context) : TextToSpeech.OnInitListener {
             var score = 0
             val combined = (name + " " + features.joinToString(" ")).lowercase(Locale.US)
             val tokens = combined.split('-', '_', ':', '.', ' ', '/', ',', '=').filter { it.isNotBlank() }
-            val isMale = isConfirmedMaleVoiceName(name, features)
-            val isFemale = !isMale && isConfirmedFemaleVoiceName(name, features)
+            val isFemale = isConfirmedFemaleVoiceName(name, features)
+            val isMale = !isFemale && isConfirmedMaleVoiceName(name, features)
 
-            if (isMale) score += 20_000
-            if (isFemale) score -= 20_000
-            if (isMale && tokens.any { it in SWEET_MALE_VOICE_TOKENS }) {
-                score += 350
+            if (isFemale) score += 20_000
+            if (isMale) score -= 20_000
+            if (isFemale && tokens.any { it in SWEET_FEMALE_VOICE_TOKENS }) {
+                score += 400
             }
-            if (!isMale && name.endsWith("-language", ignoreCase = true)) {
+            if (!isFemale && name.endsWith("-language", ignoreCase = true)) {
                 score -= 600
             }
 
             if (preferLanguageCode.equals("bn", ignoreCase = true)) {
-                if (isMale) {
+                if (isFemale) {
                     if (localeCountry.equals("BD", ignoreCase = true)) score += 2_400
-                    else if (localeCountry.equals("IN", ignoreCase = true)) score += 2_000
+                    else if (localeCountry.equals("IN", ignoreCase = true)) score += 2_200
                 } else {
-                    if (localeCountry.equals("BD", ignoreCase = true)) score += 400
+                    if (localeCountry.equals("IN", ignoreCase = true)) score += 400
                 }
             } else {
                 when {

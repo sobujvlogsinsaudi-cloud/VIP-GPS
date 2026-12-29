@@ -111,6 +111,7 @@ class GpswoxApiClient {
     }
 
     private val paymentUrlCache = ConcurrentHashMap<String, Pair<Long, String>>()
+    private val verifiedWebSessionHosts = ConcurrentHashMap<String, Long>()
     private val historyCache = ConcurrentHashMap<String, Pair<Long, VehiclePlaybackSummary>>()
     private val inFlightRequests = ConcurrentHashMap<String, CompletableDeferred<Any?>>()
     private val sessionCookiesByHost = ConcurrentHashMap<String, MutableList<okhttp3.Cookie>>()
@@ -188,6 +189,7 @@ class GpswoxApiClient {
 
     fun clearPaymentUrlCache() {
         paymentUrlCache.clear()
+        verifiedWebSessionHosts.clear()
         historyCache.clear()
         sessionCookiesByHost.clear()
         resolvedDevicesEndpointByHost.clear()
@@ -6059,6 +6061,43 @@ class GpswoxApiClient {
         return null
     }
 
+    private fun hasAuthenticatedWebSession(
+        probeClient: OkHttpClient,
+        base: String
+    ): Boolean {
+        val checkPaths = listOf("payments/subscriptions", "objects")
+        for (path in checkPaths) {
+            val ok = runCatching {
+                val req = Request.Builder()
+                    .url("$base/$path")
+                    .get()
+                    .header("Accept", "text/html,application/json")
+                    .build()
+                probeClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 200) {
+                        val body = resp.body?.string().orEmpty()
+                        val lower = body.lowercase(Locale.US)
+                        !lower.contains("type=\"password\"") &&
+                            !lower.contains("type='password'") &&
+                            !lower.contains("authentication/store")
+                    } else if (resp.code in 300..399) {
+                        val loc = resp.header("Location").orEmpty().lowercase(Locale.US)
+                        loc.isNotBlank() &&
+                            loc != base.lowercase(Locale.US) &&
+                            loc != "${base.lowercase(Locale.US)}/" &&
+                            !loc.contains("/login") &&
+                            !loc.contains("/authentication/create") &&
+                            (loc.contains("paystation") || loc.contains("payments/") || loc.contains("objects"))
+                    } else {
+                        false
+                    }
+                }
+            }.getOrDefault(false)
+            if (ok) return true
+        }
+        return false
+    }
+
     suspend fun ensureWebSession(
         gatewayUrl: String,
         identifier: String,
@@ -6069,8 +6108,24 @@ class GpswoxApiClient {
             return@withContext true
         }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
-        val existing = getSessionCookieHeaders(base)
-        if (existing.any { it.contains("laravel_session", ignoreCase = true) }) {
+        val now = System.currentTimeMillis()
+        val existingCookies = getSessionCookieHeaders(base)
+        val hasSessionCookie = existingCookies.any { it.contains("laravel_session", ignoreCase = true) }
+        val lastVerifiedAt = verifiedWebSessionHosts[base] ?: 0L
+
+        val noRedirectClient = client.newBuilder()
+            .cookieJar(sessionCookieJar)
+            .connectTimeout(4, TimeUnit.SECONDS)
+            .readTimeout(6, TimeUnit.SECONDS)
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+
+        if (hasSessionCookie && (now - lastVerifiedAt < 900_000L)) {
+            return@withContext true
+        }
+        if (hasSessionCookie && hasAuthenticatedWebSession(noRedirectClient, base)) {
+            verifiedWebSessionHosts[base] = System.currentTimeMillis()
             return@withContext true
         }
 
@@ -6082,56 +6137,154 @@ class GpswoxApiClient {
             .followSslRedirects(true)
             .build()
 
-        // Try hash login endpoint if server exposes one
+        // Try hash login endpoint if server exposes one, then verify actual auth (never trust unauthenticated cookies)
         if (apiHash.isNotBlank()) {
             val encodedHash = android.net.Uri.encode(apiHash)
-            listOf(
-                "$base/login_with_hash?hash=$encodedHash",
-                "$base/login?user_api_hash=$encodedHash"
-            ).forEach { hashUrl ->
-                runCatching {
-                    val req = Request.Builder().url(hashUrl).get().build()
-                    sessionClient.newCall(req).execute().close()
-                }
+            runCatching {
+                val req = Request.Builder().url("$base/login_with_hash?hash=$encodedHash").get().build()
+                sessionClient.newCall(req).execute().close()
             }
-            if (getSessionCookieHeaders(base).any { it.contains("laravel_session", ignoreCase = true) }) {
+            if (hasAuthenticatedWebSession(noRedirectClient, base)) {
+                verifiedWebSessionHosts[base] = System.currentTimeMillis()
                 return@withContext true
             }
         }
 
-        if (identifier.isBlank() || password.isBlank()) return@withContext false
+        val cleanId = identifier.trim()
+        if (cleanId.isBlank() || password.isBlank()) return@withContext false
 
-        // Standard Laravel CSRF web login
-        runCatching {
-            val loginPageReq = Request.Builder()
-                .url("$base/login")
-                .get()
-                .header("Accept", "text/html")
-                .build()
-            val loginHtml = sessionClient.newCall(loginPageReq).execute().use { resp ->
-                resp.body?.string().orEmpty()
+        // Standard GPSWOX / Laravel CSRF web login: inspect actual form action & input names (e.g., /authentication/store + name="login")
+        val loginPages = listOf("$base/login", "$base/authentication/create", base)
+        val seenPages = HashSet<String>()
+        for (loginPageUrl in loginPages) {
+            val pageHttpUrl = loginPageUrl.toHttpUrlOrNull() ?: continue
+            val outcome = fetchLandingPageFollowingMetaRedirects(pageHttpUrl) ?: continue
+            if (outcome.code !in 200..299) continue
+            val finalUrlStr = outcome.finalUrl.toString()
+            if (!seenPages.add(finalUrlStr)) continue
+            val html = outcome.body
+            if (!html.contains("type=\"password\"", ignoreCase = true) &&
+                !html.contains("type='password'", ignoreCase = true)
+            ) {
+                if (hasAuthenticatedWebSession(noRedirectClient, base)) {
+                    verifiedWebSessionHosts[base] = System.currentTimeMillis()
+                    return@withContext true
+                }
+                continue
             }
-            val tokenMatch = Regex("""name=["']_token["'][^>]*value=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
-                .find(loginHtml)
-                ?: Regex("""value=["']([^"']+)["'][^>]*name=["']_token["']""", RegexOption.IGNORE_CASE)
-                    .find(loginHtml)
-            val csrfToken = tokenMatch?.groupValues?.getOrNull(1).orEmpty()
 
-            val form = FormBody.Builder().apply {
-                if (csrfToken.isNotBlank()) add("_token", csrfToken)
-                add("email", identifier.trim())
-                add("password", password)
-                add("remember", "1")
-            }.build()
-            val loginPost = Request.Builder()
-                .url("$base/login")
-                .post(form)
-                .header("Referer", "$base/login")
-                .header("Accept", "text/html,application/json")
-                .build()
-            sessionClient.newCall(loginPost).execute().close()
+            val formMatches = Regex("""<form\b[\s\S]*?</form>""", RegexOption.IGNORE_CASE).findAll(html)
+            val loginFormHtml = formMatches.firstOrNull {
+                it.value.contains("type=\"password\"", ignoreCase = true) ||
+                    it.value.contains("type='password'", ignoreCase = true)
+            }?.value ?: html
+
+            val csrfToken = Regex(
+                """name=["']_token["'][^>]*value=["']([^"']+)["']""",
+                RegexOption.IGNORE_CASE
+            ).find(loginFormHtml)?.groupValues?.getOrNull(1)
+                ?: Regex(
+                    """value=["']([^"']+)["'][^>]*name=["']_token["']""",
+                    RegexOption.IGNORE_CASE
+                ).find(loginFormHtml)?.groupValues?.getOrNull(1)
+                ?: Regex(
+                    """name=["']csrf-token["'][^>]*content=["']([^"']+)["']""",
+                    RegexOption.IGNORE_CASE
+                ).find(html)?.groupValues?.getOrNull(1)
+                ?: ""
+
+            val rawAction = Regex(
+                """<form[^>]*action=["']([^"']*)["']""",
+                RegexOption.IGNORE_CASE
+            ).find(loginFormHtml)?.groupValues?.getOrNull(1)
+            val postTargetUrl = if (!rawAction.isNullOrBlank()) {
+                outcome.finalUrl.resolve(rawAction) ?: outcome.finalUrl
+            } else {
+                outcome.finalUrl
+            }
+
+            val inputRegex = Regex("""<input\b([^>]+)>""", RegexOption.IGNORE_CASE)
+            val hiddenInputs = LinkedHashMap<String, String>()
+            var discoveredUserField: String? = null
+            var discoveredPasswordField: String? = null
+            var discoveredRememberField: String? = null
+            for (m in inputRegex.findAll(loginFormHtml)) {
+                val attrs = m.groupValues[1]
+                val name = Regex("""name=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(attrs)?.groupValues?.getOrNull(1) ?: continue
+                val type = Regex("""type=["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+                    .find(attrs)?.groupValues?.getOrNull(1)?.lowercase(Locale.US) ?: "text"
+                val value = Regex("""value=["']([^"']*)["']""", RegexOption.IGNORE_CASE)
+                    .find(attrs)?.groupValues?.getOrNull(1) ?: ""
+                when {
+                    type == "hidden" -> hiddenInputs[name] = value
+                    type == "password" && discoveredPasswordField == null -> discoveredPasswordField = name
+                    type == "checkbox" && name.contains("remember", ignoreCase = true) -> discoveredRememberField = name
+                    (type == "text" || type == "email" || type == "tel") &&
+                        discoveredUserField == null &&
+                        !name.contains("captcha", ignoreCase = true) -> {
+                        discoveredUserField = name
+                    }
+                }
+            }
+
+            val candidateUserFields = buildList {
+                if (!discoveredUserField.isNullOrBlank()) add(discoveredUserField)
+                add("login")
+                add("email")
+                add("username")
+            }.distinct()
+            val pwField = discoveredPasswordField ?: "password"
+            val rememberField = discoveredRememberField ?: "remember_me"
+            val originHeader = "${outcome.finalUrl.scheme}://${outcome.finalUrl.host}" +
+                if ((outcome.finalUrl.scheme == "https" && outcome.finalUrl.port == 443) ||
+                    (outcome.finalUrl.scheme == "http" && outcome.finalUrl.port == 80)
+                ) "" else ":${outcome.finalUrl.port}"
+
+            for (userField in candidateUserFields) {
+                val formBuilder = FormBody.Builder().apply {
+                    hiddenInputs.forEach { (k, v) -> add(k, v) }
+                    if (csrfToken.isNotBlank() && !hiddenInputs.containsKey("_token")) {
+                        add("_token", csrfToken)
+                    }
+                    add(userField, cleanId)
+                    add(pwField, password)
+                    if (!hiddenInputs.containsKey(rememberField)) {
+                        add(rememberField, "1")
+                    }
+                }
+                val reqBuilder = Request.Builder()
+                    .url(postTargetUrl)
+                    .post(formBuilder.build())
+                    .header("Origin", originHeader)
+                    .header("Referer", finalUrlStr)
+                    .header("Accept", "text/html,application/json")
+                if (csrfToken.isNotBlank()) {
+                    reqBuilder.header("X-CSRF-TOKEN", csrfToken)
+                }
+                extractDecodedXsrfToken(postTargetUrl)?.let { xsrf ->
+                    reqBuilder.header("X-XSRF-TOKEN", xsrf)
+                }
+                val postSucceeded = runCatching {
+                    sessionClient.newCall(reqBuilder.build()).execute().use { resp ->
+                        val body = resp.body?.string().orEmpty().lowercase(Locale.US)
+                        val finalPath = resp.request.url.encodedPath.lowercase(Locale.US)
+                        resp.isSuccessful &&
+                            !body.contains("type=\"password\"") &&
+                            !body.contains("type='password'") &&
+                            !finalPath.contains("/login") &&
+                            !finalPath.contains("/authentication/create")
+                    }
+                }.getOrDefault(false)
+
+                if (postSucceeded || hasAuthenticatedWebSession(noRedirectClient, base)) {
+                    verifiedWebSessionHosts[base] = System.currentTimeMillis()
+                    return@withContext true
+                }
+                if (!discoveredUserField.isNullOrBlank()) break
+            }
         }
-        getSessionCookieHeaders(base).isNotEmpty()
+        false
     }
 
     suspend fun changePassword(
@@ -6506,6 +6659,9 @@ class GpswoxApiClient {
             "api/billing/pay",
             "api/payment_gateway",
             "api/gateway",
+            "api/global_track_security",
+            "api/global-track-security",
+            "api/global_track_scrutiny",
             "api/global_scrutiny",
             "api/payments",
             "api/payment",
@@ -6517,7 +6673,7 @@ class GpswoxApiClient {
             "api/get_user_data" to false,
             "api/user_data" to false
         )
-        val apiPostCandidates = apiEndpoints.take(21).map { it to true }
+        val apiPostCandidates = apiEndpoints.take(24).map { it to true }
 
         val apiResult = raceFirstNonNull(apiGetCandidates + apiPostCandidates) { (path, isPost) ->
             val urlBuilder = "$base/$path".toHttpUrlOrNull()?.newBuilder() ?: return@raceFirstNonNull null
@@ -6572,6 +6728,10 @@ class GpswoxApiClient {
                 "payments/pay",
                 "payments/subscriptions",
                 "payments/checkout",
+                "payments/global-track-security",
+                "payments/global_track_security",
+                "global-track-security",
+                "global_track_security",
                 "subscriptions/pay",
                 "billing/pay",
                 "pay",
@@ -6604,6 +6764,27 @@ class GpswoxApiClient {
             paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
             PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
             return@withContext finalized
+        }
+
+        // Batch 3: if a portal billing route exists (e.g. returns 200 or 302 auth redirect) even when OkHttp session
+        // was redirected to login, open the parameterized portal billing route in WebView (which supports auto-login)
+        val reachablePortalRoute = raceFirstNonNull(
+            listOf("payments/subscriptions", "payments/checkout", "billing", "subscriptions")
+        ) { path ->
+            val candidateUrl = "$base/$path".toHttpUrlOrNull() ?: return@raceFirstNonNull null
+            runCatching {
+                val req = Request.Builder()
+                    .url(candidateUrl)
+                    .get()
+                    .header("Accept", "text/html")
+                    .build()
+                probeClient.newCall(req).execute().use { resp ->
+                    if (resp.code == 200 || resp.code in 300..399) "$base/$path" else null
+                }
+            }.getOrNull()
+        }
+        if (!reachablePortalRoute.isNullOrBlank()) {
+            return@withContext appendPaymentParams(reachablePortalRoute, base, vehicles, periodMonths)
         }
 
         null

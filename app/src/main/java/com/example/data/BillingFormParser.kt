@@ -204,6 +204,12 @@ internal object BillingFormParser {
                     continue
                 }
 
+                val isGatewaySelect = looksLikeGatewayFieldName(lowerName) ||
+                    options.any { opt ->
+                        val l = (opt.value + " " + opt.label).lowercase(Locale.US)
+                        l.contains("global track") || l.contains("paystation") ||
+                            l.contains("sslcommerz") || l.contains("bkash")
+                    }
                 val isPlanOrDurationSelect = looksLikePlanOrDurationFieldName(lowerName) ||
                     options.any { opt ->
                         val l = opt.label.lowercase(Locale.US)
@@ -216,6 +222,13 @@ internal object BillingFormParser {
                         fields += name to best.value
                         matchedPlanField = true
                     }
+                } else if (isGatewaySelect && options.isNotEmpty()) {
+                    val bestGw = pickBestGatewayOption(options)
+                        ?: options.firstOrNull { it.attrs.contains("selected", ignoreCase = true) }
+                        ?: options.firstOrNull { it.value.isNotBlank() }
+                    if (bestGw != null) {
+                        fields += name to bestGw.value
+                    }
                 } else if (options.isNotEmpty()) {
                     val selectedOpt = options.firstOrNull { it.attrs.contains("selected", ignoreCase = true) }
                         ?: options.firstOrNull { it.value.isNotBlank() }
@@ -225,9 +238,15 @@ internal object BillingFormParser {
                 }
             }
 
-            // 3. Match radio groups for plan/period
+            // 3. Match radio groups for plan/period and gateway
             for ((radioName, options) in radioGroups) {
                 val lowerName = radioName.lowercase(Locale.US)
+                val isGatewayRadio = looksLikeGatewayFieldName(lowerName) ||
+                    options.any { opt ->
+                        val l = (opt.value + " " + opt.label + " " + opt.attrs).lowercase(Locale.US)
+                        l.contains("global track") || l.contains("paystation") ||
+                            l.contains("sslcommerz") || l.contains("bkash")
+                    }
                 val isPlanRadio = looksLikePlanOrDurationFieldName(lowerName) ||
                     options.any { opt ->
                         val l = (opt.label + " " + opt.attrs).lowercase(Locale.US)
@@ -239,6 +258,13 @@ internal object BillingFormParser {
                     if (best != null) {
                         fields += radioName to best.value
                         matchedPlanField = true
+                    }
+                } else if (isGatewayRadio && options.isNotEmpty()) {
+                    val bestGw = pickBestGatewayOption(options)
+                        ?: options.firstOrNull { it.attrs.contains("checked", ignoreCase = true) }
+                        ?: options.firstOrNull()
+                    if (bestGw != null) {
+                        fields += radioName to bestGw.value
                     }
                 } else {
                     val checked = options.firstOrNull { it.attrs.contains("checked", ignoreCase = true) }
@@ -367,6 +393,42 @@ internal object BillingFormParser {
             }
         }
         return if (bestScore > 0) bestOpt else null
+    }
+
+    private fun pickBestGatewayOption(options: List<RadioOption>): RadioOption? {
+        if (options.isEmpty()) return null
+        var best: RadioOption? = null
+        var bestScore = 0
+        for (opt in options) {
+            val combined = "${opt.value} ${opt.label} ${opt.attrs}".lowercase(Locale.US)
+            var s = 0
+            if (combined.contains("global track security") || combined.contains("global_track_security") ||
+                combined.contains("global-track-security") || combined.contains("globaltracksecurity")
+            ) {
+                s += 150
+            } else if (combined.contains("global track") || combined.contains("global_scrutiny")) {
+                s += 130
+            } else if (combined.contains("paystation")) {
+                s += 120
+            } else if (combined.contains("bkash") || combined.contains("sslcommerz") || combined.contains("nagad")) {
+                s += 90
+            }
+            if (opt.value.isNotBlank() && s > 0) s += 10
+            if (s > bestScore) {
+                bestScore = s
+                best = opt
+            }
+        }
+        return best
+    }
+
+    private fun looksLikeGatewayFieldName(lowerName: String): Boolean {
+        return lowerName.contains("gateway") ||
+            lowerName.contains("payment_method") ||
+            lowerName.contains("pay_method") ||
+            lowerName == "method" ||
+            lowerName.contains("provider") ||
+            lowerName.contains("channel")
     }
 
     private fun looksLikeDeviceFieldName(lowerName: String): Boolean {

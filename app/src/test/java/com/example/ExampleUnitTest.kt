@@ -804,73 +804,80 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `male voice candidate scoring prioritizes sweet male Bangla and English voices over female voices`() {
-        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("bn-bd-x-ban-local"))
-        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("bn-bd-x-bdm-local"))
-        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("bn-in-x-bnm-local"))
-        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("en-us-x-tpd-local"))
-        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("en-us-x-iol-local"))
-        assertFalse(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("bn-in-x-bnf-local"))
-        assertFalse(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("bn-in-x-bnx-local"))
-        assertFalse(com.example.data.FleetVoiceNotifier.isConfirmedMaleVoiceName("bn-bd-x-bdf-local"))
+    fun `female voice candidate scoring prioritizes sweet female Bangla and English voices over male voices`() {
+        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("bn-bd-x-bdf-local"))
+        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("bn-in-x-bnf-local"))
+        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("bn-in-x-bnx-local"))
+        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("en-us-x-sfg-local"))
+        assertTrue(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("en-us-x-tpf-local"))
+        assertFalse(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("bn-bd-x-ban-local"))
+        assertFalse(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("bn-bd-x-bdm-local"))
+        assertFalse(com.example.data.FleetVoiceNotifier.isConfirmedFemaleVoiceName("bn-in-x-bnm-local"))
 
-        val bnBdMaleBan = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
-            name = "bn-bd-x-ban-local",
+        val bnBdFemaleBdf = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
+            name = "bn-bd-x-bdf-local",
             localeCountry = "BD",
             isNetworkRequired = false,
             quality = 400,
             preferLanguageCode = "bn"
         )
-        val bnInFemaleBnf = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
+        val bnInFemaleBnf = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
             name = "bn-in-x-bnf-local",
-            localeCountry = "IN",
-            isNetworkRequired = false,
-            quality = 500,
-            preferLanguageCode = "bn"
-        )
-        val bnInMaleBnm = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
-            name = "bn-in-x-bnm-local",
             localeCountry = "IN",
             isNetworkRequired = false,
             quality = 400,
             preferLanguageCode = "bn"
         )
-        val bnNotInstalledMale = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
+        val bnInFemaleBnx = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
+            name = "bn-in-x-bnx-local",
+            localeCountry = "IN",
+            isNetworkRequired = false,
+            quality = 400,
+            preferLanguageCode = "bn"
+        )
+        val bnBdMaleBan = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
             name = "bn-bd-x-ban-local",
+            localeCountry = "BD",
+            isNetworkRequired = false,
+            quality = 500,
+            preferLanguageCode = "bn"
+        )
+        val bnNotInstalledFemale = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
+            name = "bn-bd-x-bdf-local",
             localeCountry = "BD",
             features = setOf("notInstalled"),
             isNetworkRequired = false,
             quality = 500,
             preferLanguageCode = "bn"
         )
-        val bnBdGeneric = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
+        val bnBdGeneric = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
             name = "bn-BD-language",
             localeCountry = "BD",
             isNetworkRequired = false,
             quality = 500,
             preferLanguageCode = "bn"
         )
-        assertTrue("BD ban male ($bnBdMaleBan) must outrank IN bnf female ($bnInFemaleBnf)", bnBdMaleBan > bnInFemaleBnf)
-        assertTrue("BD ban male ($bnBdMaleBan) must outrank IN bnm male ($bnInMaleBnm)", bnBdMaleBan > bnInMaleBnm)
-        assertTrue("IN bnm male ($bnInMaleBnm) must outrank IN bnf female ($bnInFemaleBnf)", bnInMaleBnm > bnInFemaleBnf)
-        assertTrue("BD ban male ($bnBdMaleBan) must outrank generic BD wrapper ($bnBdGeneric)", bnBdMaleBan > bnBdGeneric)
-        assertTrue("Installed male ($bnBdMaleBan) must outrank notInstalled ($bnNotInstalledMale)", bnBdMaleBan > bnNotInstalledMale)
+        assertTrue("BD bdf female ($bnBdFemaleBdf) must outrank BD ban male ($bnBdMaleBan)", bnBdFemaleBdf > bnBdMaleBan)
+        assertTrue("IN bnf female ($bnInFemaleBnf) must outrank BD ban male ($bnBdMaleBan)", bnInFemaleBnf > bnBdMaleBan)
+        assertTrue("IN bnx female ($bnInFemaleBnx) must outrank BD ban male ($bnBdMaleBan)", bnInFemaleBnx > bnBdMaleBan)
+        assertTrue("BD bdf female ($bnBdFemaleBdf) must outrank generic BD wrapper ($bnBdGeneric)", bnBdFemaleBdf > bnBdGeneric)
+        assertTrue("Installed female ($bnBdFemaleBdf) must outrank notInstalled ($bnNotInstalledFemale)", bnBdFemaleBdf > bnNotInstalledFemale)
 
-        val enUsMale = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
-            name = "en-us-x-iol-local",
+        val enUsFemale = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
+            name = "en-us-x-sfg-local",
             localeCountry = "US",
             isNetworkRequired = false,
             quality = 400,
             preferLanguageCode = "en"
         )
-        val enUsFemale = com.example.data.FleetVoiceNotifier.scoreMaleVoiceCandidate(
-            name = "en-us-x-sfg-local",
+        val enUsMale = com.example.data.FleetVoiceNotifier.scoreFemaleVoiceCandidate(
+            name = "en-us-x-iol-local",
             localeCountry = "US",
             isNetworkRequired = false,
             quality = 500,
             preferLanguageCode = "en"
         )
-        assertTrue("US male ($enUsMale) must outrank US female ($enUsFemale)", enUsMale > enUsFemale)
+        assertTrue("US female ($enUsFemale) must outrank US male ($enUsMale)", enUsFemale > enUsMale)
 
         assertEquals(
             "গাড়ি নম্বর ০১, গতি 45 কিলোমিটার প্রতি ঘণ্টায়",
@@ -1733,7 +1740,47 @@ class ExampleUnitTest {
         )
         assertTrue(js.contains("[\"301\",\"302\"]"))
         assertTrue(js.contains("targetMonths = 12"))
+        assertTrue(js.contains("global track security"))
+        assertTrue(js.contains("paystation"))
+
+        val gatewayHtml = """
+            <html>
+              <body>
+                <form action="/payments/checkout" method="POST">
+                  <input type="hidden" name="_token" value="tok-555">
+                  <input type="checkbox" name="devices[]" value="301"> A
+                  <input type="checkbox" name="devices[]" value="302"> B
+                  <select name="payment_method">
+                    <option value="bkash" selected>bKash</option>
+                    <option value="global_track_security">Global Track Security</option>
+                  </select>
+                  <select name="months">
+                    <option value="1" selected>1 Month</option>
+                    <option value="12">12 Months</option>
+                  </select>
+                </form>
+              </body>
+            </html>
+        """.trimIndent()
+        val gwSubs = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = gatewayHtml,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = "https://moveongps.com",
+            vehicles = listOf(testVehicle(id = 301L, name = "A"), testVehicle(id = 302L, name = "B")),
+            periodMonths = 12
+        )
+        assertEquals(1, gwSubs.size)
+        assertTrue(gwSubs.first().fields.contains("payment_method" to "global_track_security"))
+        assertTrue(gwSubs.first().fields.contains("months" to "12"))
+
+        val loginRedirectJs = com.example.ui.screens.buildPortalLoginRedirectJs(
+            targetCheckoutUrl = "https://moveongps.com/payments/subscriptions?months=12",
+            identifier = "global.t",
+            password = "pass\"word"
+        )
+        assertTrue(loginRedirectJs.contains("https://moveongps.com/payments/subscriptions?months=12"))
+        assertTrue(loginRedirectJs.contains("\"global.t\""))
+        assertTrue(loginRedirectJs.contains("\"pass\\\"word\""))
+        assertTrue(loginRedirectJs.contains("input[name=\"login\"]"))
     }
 }
-
-

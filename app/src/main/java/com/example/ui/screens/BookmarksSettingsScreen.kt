@@ -776,7 +776,7 @@ fun BookmarksSettingsScreen(
                                 icon = AppIcons.VolumeUp,
                                 iconTint = Color(0xFF2563EB),
                                 iconBg = if (isDark) Color(0xFF1A2B45) else Color(0xFFDBEAFE),
-                                title = if (isBangla) "মেল ভয়েস অ্যালার্ট (ছেলেদের)" else "Voice alerts (Male voice)",
+                                title = if (isBangla) "ফিমেল ভয়েস অ্যালার্ট (মেয়েদের)" else "Voice alerts (Female voice)",
                                 checked = preferences.voiceAlertsEnabled,
                                 onCheckedChange = { enabled ->
                                     tapHaptic()
@@ -848,7 +848,7 @@ fun BookmarksSettingsScreen(
                                     icon = AppIcons.Language,
                                     iconTint = Color(0xFF9333EA),
                                     iconBg = if (isDark) Color(0xFF2D1E3E) else Color(0xFFF3E8FF),
-                                    title = if (isBangla) "ভয়েস ভাষা (মেল)" else "Voice language (Male)",
+                                    title = if (isBangla) "ভয়েস ভাষা (ফিমেল)" else "Voice language (Female)",
                                     trailingText = voiceLangDisplay,
                                     onClick = {
                                         tapHaptic()
@@ -861,17 +861,17 @@ fun BookmarksSettingsScreen(
                                     icon = AppIcons.VolumeUp,
                                     iconTint = Color(0xFF2563EB),
                                     iconBg = if (isDark) Color(0xFF1A2B45) else Color(0xFFDBEAFE),
-                                    title = if (isBangla) "ছেলেদের মিষ্টি ভয়েস টেস্ট করুন" else "Test male voice",
+                                    title = if (isBangla) "মেয়েদের মিষ্টি ভয়েস টেস্ট করুন" else "Test female voice",
                                     subtitle = if (isBangla) {
-                                        "ট্যাপ করলে ছেলেদের মিষ্টি কণ্ঠে পূর্ণ গাড়ির রিপোর্ট শোনাবে"
+                                        "ট্যাপ করলে মেয়েদের মিষ্টি কণ্ঠে পূর্ণ গাড়ির রিপোর্ট শোনাবে"
                                     } else {
-                                        "Tap to hear a sample sweet male voice alert"
+                                        "Tap to hear a sample sweet female voice alert"
                                     },
                                     onClick = {
                                         tapHaptic()
                                         onTestVoiceAlert()
                                     },
-                                    testTag = "settings_test_male_voice"
+                                    testTag = "settings_test_female_voice"
                                 )
                             }
                             HorizontalDivider(color = palette.divider)
@@ -963,9 +963,9 @@ fun BookmarksSettingsScreen(
                         }
                         Text(
                             text = if (isBangla) {
-                                "পুশ ও ছেলেদের মিষ্টি ভয়েস নোটিফিকেশন অ্যাপের ভেতরে ও বাইরে সবসময় কাজ করবে।"
+                                "পুশ ও মেয়েদের মিষ্টি ভয়েস নোটিফিকেশন অ্যাপের ভেতরে ও বাইরে সবসময় কাজ করবে।"
                             } else {
-                                "Push and sweet male voice alerts stay active both inside and outside the app."
+                                "Push and sweet female voice alerts stay active both inside and outside the app."
                             },
                             fontSize = 13.sp,
                             lineHeight = 19.sp,
@@ -1521,8 +1521,8 @@ fun BookmarksSettingsScreen(
                 labelForOption = { opt ->
                     when (opt) {
                         "Auto" -> if (isBangla) "অটো (অ্যাপের ভাষা অনুযায়ী)" else "Auto (Follow App Language)"
-                        "English" -> "English (Male Voice)"
-                        else -> "বাংলা (ছেলেদের মিষ্টি ভয়েস)"
+                        "English" -> "English (Female Voice)"
+                        else -> "বাংলা (মেয়েদের মিষ্টি ভয়েস)"
                     }
                 },
                 onSelect = { chosen ->

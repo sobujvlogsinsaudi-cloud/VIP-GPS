@@ -1851,9 +1851,9 @@ class FleetMonitorCoordinator private constructor(context: Context) {
         if (sampleVehicle == null) {
             val dt = formatEventDateTime(System.currentTimeMillis(), livePrefs.use24HourFormat, preferBangla = speakBangla)
             val spoken = if (speakBangla) {
-                "আসসালামু আলাইকুম, ভিআইপি জিপিএস লাইভ ছেলেদের মিষ্টি ভয়েস অ্যালার্ট এখন চালু রয়েছে। আপনার প্রতিটি গাড়ির নম্বর, ইঞ্জিনের অবস্থা, গতি, পূর্ণ ঠিকানা, দিক এবং সময় সুন্দরভাবে জানিয়ে দেওয়া হবে। $dt"
+                "আসসালামু আলাইকুম, ভিআইপি জিপিএস লাইভ মেয়েদের মিষ্টি ভয়েস অ্যালার্ট এখন চালু রয়েছে। আপনার প্রতিটি গাড়ির নম্বর, ইঞ্জিনের অবস্থা, গতি, পূর্ণ ঠিকানা, দিক এবং সময় সুন্দরভাবে জানিয়ে দেওয়া হবে। $dt"
             } else {
-                "Hello, VIP GPS live male voice alerts are now active. You will receive clear voice updates with registration number, engine status, motion, speed, address, direction, and event time. $dt"
+                "Hello, VIP GPS live sweet female voice alerts are now active. You will receive clear voice updates with registration number, engine status, motion, speed, address, direction, and event time. $dt"
             }
             val title = if (appBangla) "ভিআইপি জিপিএস • ভয়েস ও পুশ সক্রিয়" else "VIP GPS • Voice & Push Alerts Active"
             _liveVoiceBanner.value = spoken

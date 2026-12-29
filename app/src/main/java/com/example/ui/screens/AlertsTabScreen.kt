@@ -649,7 +649,7 @@ private fun NotificationHistoryPane(
                         text = if (isBangla) {
                             "ইঞ্জিন অন/অফ, গাড়ির গতিবিধি, ওভারস্পিড, জিওফেন্স বা জিপিএস অ্যালার্ট পাঠানো হলে এখানে সংরক্ষিত থাকবে।"
                         } else {
-                            "Delivered push notifications, spoken male voice alerts, and retry attempts will appear here automatically."
+                            "Delivered push notifications, spoken female voice alerts, and retry attempts will appear here automatically."
                         },
                         fontSize = 13.sp,
                         color = palette.muted,

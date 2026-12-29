@@ -140,9 +140,9 @@ class FleetMonitorService : Service() {
             "VIP GPS 24/7 Live Alerts"
         }
         val notifBody = if (isBangla) {
-            "অ্যাপের বাইরেও ছেলেদের মিষ্টি কণ্ঠে ভয়েস ও পুশ নোটিফিকেশন সচল রয়েছে"
+            "অ্যাপের বাইরেও মেয়েদের মিষ্টি কণ্ঠে ভয়েস ও পুশ নোটিফিকেশন সচল রয়েছে"
         } else {
-            "Sweet male voice & push alerts stay active outside the app"
+            "Sweet female voice & push alerts stay active outside the app"
         }
         return runCatching {
             coordinator.voiceNotifier.buildBackgroundMonitorNotification(

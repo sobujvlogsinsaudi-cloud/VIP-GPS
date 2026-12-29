@@ -102,7 +102,7 @@ internal fun PaymentCheckoutDialog(
         val titleLabel = when (state) {
             is PaymentCheckoutState.Resolving -> state.label
             is PaymentCheckoutState.Ready -> state.label
-            is PaymentCheckoutState.Unavailable -> if (isBangla) "পেমেন্ট গেটওয়ে" else "Payment Gateway"
+            is PaymentCheckoutState.Unavailable -> if (isBangla) "Global Track Security গেটওয়ে" else "Global Track Security Gateway"
             PaymentCheckoutState.Idle -> ""
         }
 
@@ -153,10 +153,10 @@ internal fun PaymentCheckoutDialog(
                                     modifier = Modifier.size(15.dp)
                                 )
                                 Text(
-                                    text = if (isBangla) "VIP GPS • পেমেন্ট গেটওয়ে" else "VIP GPS • Secure Payment",
+                                    text = if (isBangla) "Global Track Security • পেমেন্ট গেটওয়ে" else "Global Track Security • Payment Gateway",
                                     fontFamily = SpaceGroteskFontFamily,
                                     fontWeight = FontWeight.Bold,
-                                    fontSize = 15.5.sp,
+                                    fontSize = 15.sp,
                                     color = palette.textPrimary,
                                     maxLines = 1,
                                     overflow = TextOverflow.Ellipsis
@@ -651,14 +651,20 @@ private fun DirectGatewayWebCheckout(
                     onPaymentCompleted()
                 }
                 if (webViewAlive) {
-                    if (isSamePortalHostForCheckout(url, state.cookieBaseUrl) &&
-                        (state.vehicles.isNotEmpty() || (state.periodMonths != null && state.periodMonths > 0))
-                    ) {
-                        val helperJs = buildBillingCheckoutHelperJs(
-                            vehicles = state.vehicles,
-                            periodMonths = state.periodMonths
+                    if (isSamePortalHostForCheckout(url, state.cookieBaseUrl)) {
+                        val loginRedirectJs = buildPortalLoginRedirectJs(
+                            targetCheckoutUrl = state.checkoutUrl,
+                            identifier = state.autoLoginIdentifier,
+                            password = state.autoLoginPassword
                         )
-                        runCatching { view?.evaluateJavascript(helperJs, null) }
+                        runCatching { view?.evaluateJavascript(loginRedirectJs, null) }
+                        if (state.vehicles.isNotEmpty() || (state.periodMonths != null && state.periodMonths > 0)) {
+                            val helperJs = buildBillingCheckoutHelperJs(
+                                vehicles = state.vehicles,
+                                periodMonths = state.periodMonths
+                            )
+                            runCatching { view?.evaluateJavascript(helperJs, null) }
+                        }
                     }
                     runCatching {
                         view?.evaluateJavascript(
@@ -926,6 +932,45 @@ internal fun buildBillingCheckoutHelperJs(
           try { bestBtn.click(); } catch (e) {}
         }
       }
+
+      // Prefer Global Track Security / PayStation gateway option when billing page offers multiple gateways
+      function gwScore(txt) {
+        var c = (txt || '').toLowerCase();
+        if (c.indexOf('global track security') !== -1 || c.indexOf('global_track_security') !== -1 || c.indexOf('global-track-security') !== -1) return 150;
+        if (c.indexOf('global track') !== -1) return 130;
+        if (c.indexOf('paystation') !== -1) return 120;
+        return -1;
+      }
+      var gwSelects = document.querySelectorAll('select[name*="gateway"], select[name*="method"], select[name*="provider"], select[name*="channel"]');
+      for (var gs = 0; gs < gwSelects.length; gs++) {
+        var gSel = gwSelects[gs];
+        var gBest = -1;
+        var gIdx = -1;
+        for (var go = 0; go < gSel.options.length; go++) {
+          var scGw = gwScore(gSel.options[go].value + ' ' + gSel.options[go].text);
+          if (scGw > gBest) { gBest = scGw; gIdx = go; }
+        }
+        if (gIdx >= 0 && gSel.selectedIndex !== gIdx) {
+          gSel.selectedIndex = gIdx;
+          gSel.value = gSel.options[gIdx].value;
+          fireEvents(gSel);
+        }
+      }
+      var gwRadios = document.querySelectorAll('input[type="radio"]');
+      var bestGwRadio = null;
+      var bestGwScore = -1;
+      for (var gr = 0; gr < gwRadios.length; gr++) {
+        var grad = gwRadios[gr];
+        var gWrap = grad.closest ? grad.closest('label, .form-check, .radio, .gateway-card, li, div') : null;
+        var gTxt = (grad.value || '') + ' ' + (gWrap ? (gWrap.innerText || '') : '');
+        var gSc = gwScore(gTxt);
+        if (gSc > bestGwScore) { bestGwScore = gSc; bestGwRadio = grad; }
+      }
+      if (bestGwRadio && !bestGwRadio.checked) {
+        bestGwRadio.checked = true;
+        fireEvents(bestGwRadio);
+        try { bestGwRadio.click(); } catch (e) {}
+      }
     }
 
     applySelections();
@@ -934,4 +979,65 @@ internal fun buildBillingCheckoutHelperJs(
 })();
 """.trimIndent()
 }
+
+internal fun buildPortalLoginRedirectJs(
+    targetCheckoutUrl: String,
+    identifier: String,
+    password: String
+): String {
+    fun esc(raw: String): String = buildString(raw.length + 4) {
+        append('"')
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> append("\\\\")
+                '"' -> append("\\\"")
+                '\n' -> append("\\n")
+                '\r' -> append("\\r")
+                '\t' -> append("\\t")
+                '<' -> append("\\u003C")
+                '>' -> append("\\u003E")
+                else -> append(ch)
+            }
+        }
+        append('"')
+    }
+    return """
+(function() {
+  try {
+    var targetCheckout = ${esc(targetCheckoutUrl)};
+    var userId = ${esc(identifier)};
+    var passVal = ${esc(password)};
+    var path = (window.location.pathname || '').toLowerCase();
+    var passInput = document.querySelector('input[type="password"]');
+    if (passInput && userId && passVal) {
+      if (window.__vipGpsAutoLoginSubmitted) return;
+      window.__vipGpsAutoLoginSubmitted = true;
+      var form = passInput.closest ? passInput.closest('form') : document.querySelector('form');
+      var userInput = (form || document).querySelector('input[name="login"], input[name="email"], input[name="username"], input[type="email"], input[type="text"]');
+      if (userInput) {
+        userInput.value = userId;
+        userInput.dispatchEvent(new Event('input', { bubbles: true }));
+        userInput.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+      passInput.value = passVal;
+      passInput.dispatchEvent(new Event('input', { bubbles: true }));
+      passInput.dispatchEvent(new Event('change', { bubbles: true }));
+      var rem = (form || document).querySelector('input[name="remember_me"], input[name="remember"]');
+      if (rem) rem.checked = true;
+      if (form) {
+        setTimeout(function() { try { form.submit(); } catch (e) {} }, 120);
+      }
+      return;
+    }
+    var isBillingPage = path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
+      path.indexOf('/billing') !== -1 || path.indexOf('/checkout') !== -1 || path.indexOf('/pay') !== -1;
+    if (!isBillingPage && targetCheckout && !window.__vipGpsRedirectedToCheckout) {
+      window.__vipGpsRedirectedToCheckout = true;
+      window.location.href = targetCheckout;
+    }
+  } catch (e) {}
+})();
+""".trimIndent()
+}
+
 

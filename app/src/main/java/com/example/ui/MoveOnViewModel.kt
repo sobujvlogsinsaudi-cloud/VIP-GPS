@@ -190,7 +190,9 @@ sealed interface PaymentCheckoutState {
         val sessionCookies: List<String> = emptyList(),
         val cookieBaseUrl: String = PRIMARY_PORTAL_URL,
         val vehicles: List<FleetVehicle> = emptyList(),
-        val periodMonths: Int? = null
+        val periodMonths: Int? = null,
+        val autoLoginIdentifier: String = "",
+        val autoLoginPassword: String = ""
     ) : PaymentCheckoutState
     data class Unavailable(
         val message: String,
@@ -3479,17 +3481,34 @@ class MoveOnViewModel(
         }
     }
 
+    private fun resolveSessionPassword(prefs: PortalPreferences, baseGateway: String): String {
+        sessionPasswordInMemory?.takeIf { it.isNotBlank() }?.let { return it }
+        val emailKey = prefs.savedEmail.trim()
+        if (emailKey.isBlank()) return ""
+        val baseHost = runCatching {
+            java.net.URI(baseGateway).host?.lowercase(Locale.US)?.removePrefix("www.")
+        }.getOrNull()
+        val matched = prefs.savedAccounts.firstOrNull { acc ->
+            acc.email.equals(emailKey, ignoreCase = true) &&
+                (baseHost == null || runCatching {
+                    java.net.URI(acc.gatewayUrl).host?.lowercase(Locale.US)?.removePrefix("www.") == baseHost
+                }.getOrDefault(false))
+        } ?: prefs.savedAccounts.firstOrNull { it.email.equals(emailKey, ignoreCase = true) }
+        return matched?.password.orEmpty()
+    }
+
     fun refreshDeviceMonthlyRates() {
         val prefs = preferences.value
         val base = prefs.gatewayUrl.ifBlank { PRIMARY_PORTAL_URL }
         val session = _sessionMode.value as? AppSessionMode.Authenticated ?: return
         if (session.apiHash.isBlank()) return
+        val resolvedPassword = resolveSessionPassword(prefs, base)
         viewModelScope.launch {
             runCatching {
                 apiClient.ensureWebSession(
                     gatewayUrl = base,
                     identifier = prefs.savedEmail,
-                    password = sessionPasswordInMemory.orEmpty(),
+                    password = resolvedPassword,
                     apiHash = session.apiHash
                 )
             }
@@ -3577,6 +3596,8 @@ class MoveOnViewModel(
         }
         val label = "$baseLabel$periodSuffix"
 
+        val resolvedPassword = resolveSessionPassword(prefs, base)
+
         _selectedVehicleDetail.value = null
         billingJob?.cancel()
         _paymentCheckoutState.value = PaymentCheckoutState.Resolving(label = label)
@@ -3586,7 +3607,7 @@ class MoveOnViewModel(
                 apiClient.ensureWebSession(
                     gatewayUrl = base,
                     identifier = prefs.savedEmail,
-                    password = sessionPasswordInMemory.orEmpty(),
+                    password = resolvedPassword,
                     apiHash = apiHash
                 )
             }
@@ -3607,7 +3628,9 @@ class MoveOnViewModel(
                     sessionCookies = cookies,
                     cookieBaseUrl = base,
                     vehicles = vehicles,
-                    periodMonths = periodMonths
+                    periodMonths = periodMonths,
+                    autoLoginIdentifier = prefs.savedEmail.trim(),
+                    autoLoginPassword = resolvedPassword
                 )
             } else {
                 _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
@@ -4184,7 +4207,7 @@ class MoveOnViewModel(
             )
             return
         }
-        val effectiveCurrent = currentPassword.ifBlank { sessionPasswordInMemory.orEmpty() }
+        val effectiveCurrent = currentPassword.ifBlank { resolveSessionPassword(prefs, session.gatewayUrl) }
         val accountId = prefs.savedEmail.trim()
 
         viewModelScope.launch {
