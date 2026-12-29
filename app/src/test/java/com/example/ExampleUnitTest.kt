@@ -1814,5 +1814,41 @@ class ExampleUnitTest {
         assertTrue(loginRedirectJs.contains("__vipGpsCheckoutAttempts"))
         assertTrue(loginRedirectJs.contains("getModalContent"))
         assertTrue(loginRedirectJs.contains("unblockLoadingCurtain"))
+        assertTrue(loginRedirectJs.contains("isAdminOrObjects"))
+        assertTrue(js.contains("isAdminOrObjects"))
+        assertTrue(js.contains("tryAutoAdvanceToGateway"))
+
+        val base = "https://moveongps.com"
+        assertTrue(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/", base))
+        assertTrue(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/objects", base))
+        assertTrue(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/objects?id=1", base))
+        assertTrue(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/admin", base))
+        assertTrue(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/admin/objects", base))
+        assertFalse(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/payments/subscriptions", base))
+        assertFalse(GpswoxApiClient.isNonBillingPortalUrl("https://moveongps.com/payments/checkout?plan_id=2", base))
+        assertFalse(GpswoxApiClient.isNonBillingPortalUrl("https://api.paystation.com.bd/checkout/TOKEN-123", base))
+        assertNull(GpswoxApiClient.normalizePaymentUrl("https://moveongps.com/objects", base))
+        assertNull(GpswoxApiClient.normalizePaymentUrl("https://moveongps.com/admin/objects", base))
+
+        val implicitGetHtml = """
+            <html>
+              <head><meta name="csrf-token" content="meta-tok-123"></head>
+              <body>
+                <form action="/payments/checkout">
+                  <select name="gateway"><option value="paystation" selected>PayStation</option></select>
+                  <select name="months"><option value="12" selected>12 Months</option></select>
+                </form>
+              </body>
+            </html>
+        """.trimIndent()
+        val implicitGetSubs = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = implicitGetHtml,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = base,
+            vehicles = listOf(testVehicle(id = 301L, name = "A")),
+            periodMonths = 12
+        )
+        assertEquals(1, implicitGetSubs.size)
+        assertEquals("GET", implicitGetSubs.first().method)
     }
 }

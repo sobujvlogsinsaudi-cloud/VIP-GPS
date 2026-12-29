@@ -815,9 +815,12 @@ internal fun buildBillingCheckoutHelperJs(
     var targetImeis = $imeisJson;
     var targetMonths = $monthsVal;
     var path = (window.location.pathname || '').toLowerCase();
-    var isBillingPage = path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
+    var isAdminOrObjects = path === '' || path === '/' || path === '/objects' || path.indexOf('/objects/') === 0 ||
+      path === '/admin' || (path.indexOf('/admin/') === 0 && path.indexOf('payment') === -1 && path.indexOf('checkout') === -1);
+    var isBillingPage = !isAdminOrObjects && (path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
       path.indexOf('/billing') !== -1 || path.indexOf('/checkout') !== -1 || path.indexOf('/pay') !== -1 ||
-      path.indexOf('global-track-security') !== -1 || path.indexOf('global_track_security') !== -1;
+      path.indexOf('device_plans') !== -1 || path.indexOf('global-track-security') !== -1 ||
+      path.indexOf('global_track_security') !== -1);
 
     function unblockBillingLoadingCurtain() {
       try {
@@ -843,6 +846,7 @@ internal fun buildBillingCheckoutHelperJs(
     }
 
     unblockBillingLoadingCurtain();
+    if (!isBillingPage) return;
 
     var applyKey = targetIds.join(',') + '|' + targetMonths + '|' + window.location.pathname;
     if (window.__vipGpsCheckoutApplied === applyKey) return;
@@ -1059,10 +1063,45 @@ internal fun buildBillingCheckoutHelperJs(
       }
     }
 
+    function tryAutoAdvanceToGateway() {
+      try {
+        if (path.indexOf('/checkout') !== -1) return;
+        var advKey = '__vipGpsAutoAdv_' + applyKey;
+        try {
+          if (window.sessionStorage.getItem(advKey)) return;
+        } catch (e) {}
+        var submitCandidates = document.querySelectorAll(
+          'a[href*="payments/checkout"], a[href*="paystation"], button[data-gateway], ' +
+          'form[action*="checkout"] button[type="submit"], form[action*="checkout"] input[type="submit"], ' +
+          'form[action*="pay"] button[type="submit"], form[action*="pay"] input[type="submit"]'
+        );
+        var bestAction = null;
+        var bestActionScore = -1;
+        for (var sa = 0; sa < submitCandidates.length; sa++) {
+          var act = submitCandidates[sa];
+          var txt = ((act.getAttribute('href') || '') + ' ' + (act.innerText || act.value || '') + ' ' + (act.getAttribute('data-gateway') || '')).toLowerCase();
+          if (txt.indexOf('cancel') !== -1 || txt.indexOf('back') !== -1 || txt.indexOf('close') !== -1 || txt.indexOf('logout') !== -1 || txt.indexOf('delete') !== -1) continue;
+          var sc = 10;
+          if (txt.indexOf('global track security') !== -1 || txt.indexOf('paystation') !== -1) sc += 150;
+          if (txt.indexOf('payments/checkout') !== -1) sc += 100;
+          if (targetMonths >= 12 && (txt.indexOf('12') !== -1 || txt.indexOf('year') !== -1 || txt.indexOf('annual') !== -1)) sc += 60;
+          if (targetMonths === 1 && (txt.indexOf('1 month') !== -1 || txt.indexOf('monthly') !== -1)) sc += 40;
+          if (sc > bestActionScore) { bestActionScore = sc; bestAction = act; }
+        }
+        if (bestAction && bestActionScore >= 100) {
+          try { window.sessionStorage.setItem(advKey, '1'); } catch (e) {}
+          bestAction.click();
+        }
+      } catch (e) {}
+    }
+
     applySelections();
     setTimeout(applySelections, 450);
-    setTimeout(applySelections, 1200);
-    setTimeout(applySelections, 2400);
+    setTimeout(function() {
+      applySelections();
+      tryAutoAdvanceToGateway();
+    }, 950);
+    setTimeout(applySelections, 2000);
   } catch (e) {}
 })();
 """.trimIndent()
@@ -1096,9 +1135,12 @@ internal fun buildPortalLoginRedirectJs(
     var userId = ${esc(identifier)};
     var passVal = ${esc(password)};
     var path = (window.location.pathname || '').toLowerCase();
-    var isBillingPage = path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
+    var isAdminOrObjects = path === '' || path === '/' || path === '/objects' || path.indexOf('/objects/') === 0 ||
+      path === '/admin' || (path.indexOf('/admin/') === 0 && path.indexOf('payment') === -1 && path.indexOf('checkout') === -1);
+    var isBillingPage = !isAdminOrObjects && (path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
       path.indexOf('/billing') !== -1 || path.indexOf('/checkout') !== -1 || path.indexOf('/pay') !== -1 ||
-      path.indexOf('global-track-security') !== -1 || path.indexOf('global_track_security') !== -1;
+      path.indexOf('device_plans') !== -1 || path.indexOf('global-track-security') !== -1 ||
+      path.indexOf('global_track_security') !== -1);
 
     function unblockLoadingCurtain(forceHide) {
       try {
@@ -1184,7 +1226,8 @@ internal fun buildPortalLoginRedirectJs(
       return;
     }
 
-    if (!isBillingPage && targetCheckout && !window.__vipGpsRedirectedToCheckout) {
+    var targetIsPortalShell = !targetCheckout || /\/(?:objects|admin|login)(?:[/?#]|$)/i.test(targetCheckout);
+    if (!isBillingPage && !targetIsPortalShell && !window.__vipGpsRedirectedToCheckout) {
       window.__vipGpsRedirectedToCheckout = true;
       var attemptKey = '__vipGpsCheckoutAttempts';
       var attempts = 0;

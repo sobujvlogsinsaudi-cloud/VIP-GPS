@@ -6077,9 +6077,10 @@ class GpswoxApiClient {
                     if (resp.code == 200) {
                         val body = resp.body?.string().orEmpty()
                         val lower = body.lowercase(Locale.US)
-                        !lower.contains("type=\"password\"") &&
-                            !lower.contains("type='password'") &&
-                            !lower.contains("authentication/store")
+                        val isLoginPage = lower.contains("authentication/store") ||
+                            ((lower.contains("type=\"password\"") || lower.contains("type='password'")) &&
+                                (lower.contains("name=\"login\"") || lower.contains("action=\"${base.lowercase(Locale.US)}/login")))
+                        !isLoginPage
                     } else if (resp.code in 300..399) {
                         val loc = resp.header("Location").orEmpty().lowercase(Locale.US)
                         loc.isNotBlank() &&
@@ -6087,7 +6088,7 @@ class GpswoxApiClient {
                             loc != "${base.lowercase(Locale.US)}/" &&
                             !loc.contains("/login") &&
                             !loc.contains("/authentication/create") &&
-                            (loc.contains("paystation") || loc.contains("payments/") || loc.contains("objects"))
+                            (loc.contains("paystation") || loc.contains("payments/") || loc.contains("objects") || loc.contains("/admin"))
                     } else {
                         false
                     }
@@ -6713,7 +6714,8 @@ class GpswoxApiClient {
             return@withContext finalized
         }
 
-        // Batch 2: probe direct checkout/gateway routes first so portal wrapper pages don't cancel direct checkout probes
+        // Batch 2A: probe subscription/plan entry routes FIRST so forms/links containing plan_id & gateway
+        // resolve cleanly to /payments/checkout -> external PayStation/Global Track Security gateway URL.
         val qs = BillingFormParser.buildPaymentParams(
             apiHash = apiHash,
             vehicles = vehicles,
@@ -6721,6 +6723,37 @@ class GpswoxApiClient {
             includePostArrayAliases = false
         ).joinToString("&") { (k, v) -> "${android.net.Uri.encode(k)}=${android.net.Uri.encode(v)}" }
 
+        val subscriptionCandidates = listOf(
+            "payments/subscriptions",
+            "device_plans",
+            "subscriptions",
+            "billing"
+        )
+        val subscriptionPaths = buildList {
+            subscriptionCandidates.forEach { rel ->
+                if (qs.isNotBlank()) add("$rel?$qs")
+                add(rel)
+            }
+        }
+        val subscriptionResult = raceFirstNonNull(subscriptionPaths) { rel ->
+            val httpUrl = "$base/$rel".toHttpUrlOrNull() ?: return@raceFirstNonNull null
+            probePaymentCandidate(
+                probeClient = probeClient,
+                httpUrl = httpUrl,
+                base = base,
+                acceptHtmlPage = true,
+                vehicles = vehicles,
+                periodMonths = periodMonths
+            )
+        }
+        if (!subscriptionResult.isNullOrBlank()) {
+            val finalized = appendPaymentParams(subscriptionResult, base, vehicles, periodMonths)
+            paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
+            PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
+            return@withContext finalized
+        }
+
+        // Batch 2B: probe direct checkout/gateway routes (redirects to /objects or /admin are strictly rejected)
         val directCandidates = listOf(
             "paystation",
             "payments/checkout",
@@ -6732,6 +6765,7 @@ class GpswoxApiClient {
             "payments/pay",
             "subscriptions/pay",
             "billing/pay",
+            "payments",
             "checkout",
             "pay"
         )
@@ -6759,43 +6793,24 @@ class GpswoxApiClient {
             return@withContext finalized
         }
 
-        // Batch 2B: probe portal billing/subscriptions pages with active session cookies
-        val wrapperCandidates = listOf(
-            "payments/subscriptions",
-            "payments",
-            "billing",
-            "subscriptions",
-            "global-scrutiny",
-            "global_scrutiny"
+        // Batch 2C: inspect authenticated /objects and /admin navigation HTML purely to discover custom gateway/billing links
+        val discoveredFromPortal = discoverPaymentUrlFromPortalPages(
+            probeClient = probeClient,
+            base = base,
+            vehicles = vehicles,
+            periodMonths = periodMonths
         )
-        val wrapperWebPaths = buildList {
-            wrapperCandidates.forEach { rel ->
-                if (qs.isNotBlank()) add("$rel?$qs")
-                add(rel)
-            }
-        }
-        val wrapperWebResult = raceFirstNonNull(wrapperWebPaths) { rel ->
-            val httpUrl = "$base/$rel".toHttpUrlOrNull() ?: return@raceFirstNonNull null
-            probePaymentCandidate(
-                probeClient = probeClient,
-                httpUrl = httpUrl,
-                base = base,
-                acceptHtmlPage = true,
-                vehicles = vehicles,
-                periodMonths = periodMonths
-            )
-        }
-        if (!wrapperWebResult.isNullOrBlank()) {
-            val finalized = appendPaymentParams(wrapperWebResult, base, vehicles, periodMonths)
+        if (!discoveredFromPortal.isNullOrBlank()) {
+            val finalized = appendPaymentParams(discoveredFromPortal, base, vehicles, periodMonths)
             paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
             PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
             return@withContext finalized
         }
 
-        // Batch 3: if a portal billing route exists (e.g. returns 200 or 302 auth redirect) even when OkHttp session
-        // was redirected to login, open the parameterized portal billing route in WebView (which supports auto-login)
+        // Batch 3: if a portal billing route returns 200 or redirects ONLY to login (so WebView auto-login can open it)
+        // or to a valid billing/external gateway URL (never /objects or /admin), open that billing route in WebView.
         val reachablePortalRoute = raceFirstNonNull(
-            listOf("payments/subscriptions", "payments/checkout", "billing", "subscriptions")
+            listOf("payments/subscriptions", "device_plans", "payments/checkout", "billing", "subscriptions")
         ) { path ->
             val candidateUrl = "$base/$path".toHttpUrlOrNull() ?: return@raceFirstNonNull null
             runCatching {
@@ -6805,7 +6820,24 @@ class GpswoxApiClient {
                     .header("Accept", "text/html")
                     .build()
                 probeClient.newCall(req).execute().use { resp ->
-                    if (resp.code == 200 || resp.code in 300..399) "$base/$path" else null
+                    when (resp.code) {
+                        200 -> "$base/$path"
+                        in 300..399 -> {
+                            val loc = resp.header("Location").orEmpty()
+                            val locLower = loc.lowercase(Locale.US)
+                            val resolvedLoc = candidateUrl.resolve(loc)?.toString() ?: normalizePaymentUrl(loc, base)
+                            val redirectsToLogin = locLower == base.lowercase(Locale.US) ||
+                                locLower == "${base.lowercase(Locale.US)}/" ||
+                                locLower.contains("/login") ||
+                                locLower.contains("/authentication")
+                            when {
+                                redirectsToLogin -> "$base/$path"
+                                !resolvedLoc.isNullOrBlank() && !isNonBillingPortalUrl(resolvedLoc, base) -> resolvedLoc
+                                else -> null
+                            }
+                        }
+                        else -> null
+                    }
                 }
             }.getOrNull()
         }
@@ -6814,6 +6846,53 @@ class GpswoxApiClient {
         }
 
         null
+    }
+
+    private fun discoverPaymentUrlFromPortalPages(
+        probeClient: OkHttpClient,
+        base: String,
+        vehicles: List<FleetVehicle>,
+        periodMonths: Int?
+    ): String? {
+        for (portalPath in listOf("objects", "admin")) {
+            val pageUrl = "$base/$portalPath"
+            val html = runCatching {
+                val req = Request.Builder()
+                    .url(pageUrl)
+                    .get()
+                    .header("Accept", "text/html")
+                    .build()
+                probeClient.newCall(req).execute().use { resp ->
+                    if (resp.isSuccessful) resp.body?.string().orEmpty() else ""
+                }
+            }.getOrDefault("")
+            if (html.isBlank()) continue
+            val external = extractExternalGatewayFromHtml(html, base)
+            if (!external.isNullOrBlank() && !isNonBillingPortalUrl(external, base)) {
+                return external
+            }
+            val candidateLink = extractBestPortalCheckoutLinkFromHtml(
+                html = html,
+                pageUrl = pageUrl,
+                base = base,
+                vehicles = vehicles,
+                periodMonths = periodMonths
+            ) ?: continue
+            val parameterized = appendPaymentParams(candidateLink, base, vehicles, periodMonths)
+            val httpCandidate = parameterized.toHttpUrlOrNull() ?: continue
+            val resolved = probePaymentCandidate(
+                probeClient = probeClient,
+                httpUrl = httpCandidate,
+                base = base,
+                acceptHtmlPage = true,
+                vehicles = vehicles,
+                periodMonths = periodMonths
+            )
+            if (!resolved.isNullOrBlank() && !isNonBillingPortalUrl(resolved, base)) {
+                return resolved
+            }
+        }
+        return null
     }
 
     suspend fun resolvePaymentUrl(
@@ -7201,7 +7280,10 @@ class GpswoxApiClient {
     ): String? = runCatching {
         var currentUrl = httpUrl
         var currentBody = postBody
-        for (hop in 0 until 4) {
+        for (hop in 0 until 5) {
+            if (isNonBillingPortalUrl(currentUrl.toString(), base)) {
+                return@runCatching null
+            }
             val reqBuilder = Request.Builder()
                 .url(currentUrl)
                 .header("Accept", "application/json, text/html")
@@ -7220,6 +7302,9 @@ class GpswoxApiClient {
                 if (response.code in 300..399) {
                     val location = response.header("Location")
                     val normalized = normalizePaymentUrl(location, base) ?: return@runCatching null
+                    if (isNonBillingPortalUrl(normalized, base)) {
+                        return@runCatching null
+                    }
                     val nextHttpUrl = normalized.toHttpUrlOrNull() ?: return@runCatching normalized
                     val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)
                     val nextHost = nextHttpUrl.host.lowercase(Locale.US)
@@ -7228,6 +7313,11 @@ class GpswoxApiClient {
                         return@runCatching normalized
                     }
                     currentUrl = nextHttpUrl
+                    currentBody = null
+                    return@use
+                }
+                if (response.code == 405 && currentBody != null) {
+                    // Retry POST-rejected form/endpoint as GET
                     currentBody = null
                     return@use
                 }
@@ -7244,14 +7334,16 @@ class GpswoxApiClient {
 
                 val lower = raw.lowercase(Locale.US)
                 val looksHtml = lower.contains("<html") || lower.contains("<!doctype") || lower.contains("<form") || lower.contains("<script")
-                val looksLikeLoginOrError = lower.contains("name=\"password\"") ||
-                    lower.contains("type=\"password\"") ||
+                val hasLoginAction = lower.contains("authentication/store") ||
+                    ((lower.contains("name=\"password\"") || lower.contains("type=\"password\"")) &&
+                        (lower.contains("name=\"login\"") || lower.contains("<title>login")))
+                val looksLikeLoginOrError = hasLoginAction ||
                     lower.contains("404 not found") ||
                     lower.contains("page not found") ||
                     lower.contains("could not be found") ||
                     lower.contains("page you are looking for") ||
                     lower.contains("whoops, looks like something went wrong")
-                if (looksHtml && !looksLikeLoginOrError) {
+                if (looksHtml && !looksLikeLoginOrError && !isNonBillingPortalUrl(currentUrl.toString(), base)) {
                     val forms = if (allowFormResolution) {
                         BillingFormParser.extractBillingFormSubmissions(
                             html = raw,
@@ -7265,19 +7357,49 @@ class GpswoxApiClient {
                     }
                     if (forms.isNotEmpty()) {
                         for (form in forms.take(3)) {
-                            val submitted = submitBillingForm(probeClient, form, base, currentUrl.toString())
-                            if (!submitted.isNullOrBlank()) {
+                            if (isNonBillingPortalUrl(form.actionUrl, base)) continue
+                            val submitted = submitBillingForm(
+                                probeClient = probeClient,
+                                form = form,
+                                base = base,
+                                refererUrl = currentUrl.toString(),
+                                vehicles = vehicles,
+                                periodMonths = periodMonths
+                            )
+                            if (!submitted.isNullOrBlank() && !isNonBillingPortalUrl(submitted, base)) {
                                 return@runCatching submitted
                             }
                         }
                     }
-                    // Extract inline external gateway URL or direct checkout link from response HTML
-                    if (!allowFormResolution || forms.isEmpty() || (vehicles.size <= 1 && (periodMonths == null || periodMonths <= 1))) {
-                        extractExternalGatewayFromHtml(raw, base)?.let { return@runCatching it }
+                    extractExternalGatewayFromHtml(raw, base)?.let { ext ->
+                        if (!isNonBillingPortalUrl(ext, base)) return@runCatching ext
                     }
-                    if (!currentUrl.encodedPath.contains("/checkout", ignoreCase = true)) {
-                        extractPortalCheckoutLinkFromHtml(raw, currentUrl.toString(), base)?.let { checkoutHref ->
-                            return@runCatching checkoutHref
+                    if (allowFormResolution && !currentUrl.encodedPath.contains("/checkout", ignoreCase = true)) {
+                        extractBestPortalCheckoutLinkFromHtml(
+                            html = raw,
+                            pageUrl = currentUrl.toString(),
+                            base = base,
+                            vehicles = vehicles,
+                            periodMonths = periodMonths
+                        )?.let { checkoutHref ->
+                            val parameterized = appendPaymentParams(checkoutHref, base, vehicles, periodMonths)
+                            val linkHttp = parameterized.toHttpUrlOrNull()
+                            if (linkHttp != null && !isNonBillingPortalUrl(parameterized, base)) {
+                                val followed = probePaymentCandidate(
+                                    probeClient = probeClient,
+                                    httpUrl = linkHttp,
+                                    base = base,
+                                    acceptHtmlPage = true,
+                                    vehicles = vehicles,
+                                    periodMonths = periodMonths,
+                                    allowFormResolution = false,
+                                    refererUrl = currentUrl.toString()
+                                )
+                                if (!followed.isNullOrBlank() && !isNonBillingPortalUrl(followed, base)) {
+                                    return@runCatching followed
+                                }
+                                return@runCatching parameterized
+                            }
                         }
                     }
                     if (acceptHtmlPage) {
@@ -7294,54 +7416,131 @@ class GpswoxApiClient {
         probeClient: OkHttpClient,
         form: BillingFormSubmission,
         base: String,
-        refererUrl: String
+        refererUrl: String,
+        vehicles: List<FleetVehicle> = emptyList(),
+        periodMonths: Int? = null
     ): String? {
+        if (isNonBillingPortalUrl(form.actionUrl, base)) return null
         val actionHttp = form.actionUrl.toHttpUrlOrNull() ?: return null
-        val targetUrl: okhttp3.HttpUrl
-        val postBody: okhttp3.RequestBody?
-        if (form.method.equals("GET", ignoreCase = true)) {
-            val b = actionHttp.newBuilder()
-            form.fields.forEach { (k, v) -> b.addQueryParameter(k, v) }
-            targetUrl = b.build()
-            postBody = null
-        } else {
-            targetUrl = actionHttp
-            postBody = FormBody.Builder().apply {
-                form.fields.forEach { (k, v) -> add(k, v) }
-            }.build()
+        val getUrl = actionHttp.newBuilder().apply {
+            form.fields.forEach { (k, v) -> addQueryParameter(k, v) }
+        }.build()
+        val actionIsCheckout = actionHttp.encodedPath.contains("checkout", ignoreCase = true) ||
+            actionHttp.encodedPath.contains("paystation", ignoreCase = true) ||
+            actionHttp.encodedPath.contains("global", ignoreCase = true)
+
+        if (!form.method.equals("POST", ignoreCase = true)) {
+            return probePaymentCandidate(
+                probeClient = probeClient,
+                httpUrl = getUrl,
+                base = base,
+                acceptHtmlPage = actionIsCheckout,
+                postBody = null,
+                vehicles = vehicles,
+                periodMonths = periodMonths,
+                allowFormResolution = false,
+                refererUrl = refererUrl,
+                csrfToken = form.csrfToken
+            )
         }
-        val actionIsCheckout = targetUrl.encodedPath.contains("checkout", ignoreCase = true) ||
-            targetUrl.encodedPath.contains("paystation", ignoreCase = true) ||
-            targetUrl.encodedPath.contains("global", ignoreCase = true)
+
+        val postBody = FormBody.Builder().apply {
+            form.fields.forEach { (k, v) -> add(k, v) }
+        }.build()
         return probePaymentCandidate(
             probeClient = probeClient,
-            httpUrl = targetUrl,
+            httpUrl = actionHttp,
             base = base,
-            acceptHtmlPage = actionIsCheckout && form.method.equals("GET", ignoreCase = true),
+            acceptHtmlPage = false,
             postBody = postBody,
+            vehicles = vehicles,
+            periodMonths = periodMonths,
+            allowFormResolution = false,
+            refererUrl = refererUrl,
+            csrfToken = form.csrfToken
+        ) ?: probePaymentCandidate(
+            probeClient = probeClient,
+            httpUrl = getUrl,
+            base = base,
+            acceptHtmlPage = actionIsCheckout,
+            postBody = null,
+            vehicles = vehicles,
+            periodMonths = periodMonths,
             allowFormResolution = false,
             refererUrl = refererUrl,
             csrfToken = form.csrfToken
         )
     }
 
-    private fun extractPortalCheckoutLinkFromHtml(
+    private fun extractBestPortalCheckoutLinkFromHtml(
         html: String,
         pageUrl: String,
-        base: String
+        base: String,
+        vehicles: List<FleetVehicle> = emptyList(),
+        periodMonths: Int? = null
     ): String? {
-        val linkPattern = Regex(
-            """(?:href|data-url|action)\s*=\s*["']([^"']*(?:payments/checkout|paystation|global[-_]?track[-_]?security)[^"']*)["']""",
-            RegexOption.IGNORE_CASE
+        val anchorRegex = Regex(
+            """<(?:a|button|li|div)\b([^>]*\b(?:href|data-url|action)\s*=\s*["']([^"']+)["'][^>]*)>(.*?)</(?:a|button|li|div)>""",
+            setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
         )
-        for (match in linkPattern.findAll(html)) {
-            val rawTarget = match.groupValues.getOrNull(1)?.trim().orEmpty()
-            if (rawTarget.isBlank() || rawTarget.startsWith("#") || rawTarget.startsWith("javascript:", true)) continue
+        val wantYear = (periodMonths ?: 1) >= 12
+        var bestScore = 0
+        var bestResolved: String? = null
+
+        fun scoreCandidate(rawTarget: String, contextText: String) {
+            if (rawTarget.isBlank() || rawTarget.startsWith("#") || rawTarget.startsWith("javascript:", true)) return
             val resolved = pageUrl.toHttpUrlOrNull()?.resolve(rawTarget)?.toString()
                 ?: normalizePaymentUrl(rawTarget, base)
-            if (!resolved.isNullOrBlank()) return resolved
+                ?: return
+            if (isNonBillingPortalUrl(resolved, base)) return
+            val targetLower = resolved.lowercase(Locale.US)
+            val ctxLower = contextText.replace(Regex("<[^>]+>"), " ").lowercase(Locale.US)
+            val combined = "$targetLower $ctxLower"
+
+            val looksBilling = targetLower.contains("paystation") ||
+                targetLower.contains("payments/checkout") ||
+                targetLower.contains("payments/subscriptions") ||
+                targetLower.contains("device_plans") ||
+                targetLower.contains("global-track") ||
+                targetLower.contains("global_track") ||
+                targetLower.contains("sslcommerz") ||
+                targetLower.contains("bkash") ||
+                combined.contains("pay bill") ||
+                combined.contains("renew") ||
+                combined.contains("subscription")
+            if (!looksBilling) return
+
+            var score = 10
+            if (targetLower.contains("paystation") || combined.contains("global track security")) score += 160
+            if (targetLower.contains("payments/checkout")) score += 120
+            if (targetLower.contains("payments/subscriptions") || targetLower.contains("device_plans")) score += 60
+            if (wantYear) {
+                if (combined.contains("12") || combined.contains("year") || combined.contains("annual") || combined.contains("20%")) score += 70
+                if (combined.contains("1 month") || combined.contains("monthly")) score -= 35
+            } else {
+                if (combined.contains("1 month") || combined.contains("monthly") || combined.contains("1m")) score += 50
+                if (combined.contains("12 month") || combined.contains("yearly") || combined.contains("annual")) score -= 35
+            }
+            if (vehicles.size == 1 && combined.contains(vehicles.first().id.toString())) score += 40
+            if (score > bestScore) {
+                bestScore = score
+                bestResolved = resolved
+            }
         }
-        return null
+
+        for (m in anchorRegex.findAll(html)) {
+            scoreCandidate(m.groupValues[2].trim(), "${m.groupValues[1]} ${m.groupValues[3]}")
+        }
+        if (bestResolved == null) {
+            val attrRegex = Regex(
+                """(?:href|data-url|action)\s*=\s*["']([^"']*(?:payments/checkout|payments/subscriptions|device_plans|paystation|global[-_]?track[-_]?security)[^"']*)["']""",
+                RegexOption.IGNORE_CASE
+            )
+            for (m in attrRegex.findAll(html)) {
+                scoreCandidate(m.groupValues[1].trim(), "")
+            }
+        }
+        return bestResolved
     }
 
     private fun extractExternalGatewayFromHtml(html: String, base: String): String? {
@@ -7911,6 +8110,33 @@ class GpswoxApiClient {
             "gateway"
         )
 
+        internal fun isNonBillingPortalUrl(url: String?, baseGatewayUrl: String): Boolean {
+            val trimmed = url?.trim().orEmpty()
+            if (trimmed.isBlank()) return true
+            val parsed = trimmed.toHttpUrlOrNull() ?: return false
+            val baseHost = baseGatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
+                .toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: return false
+            val urlHost = parsed.host.lowercase(Locale.US).removePrefix("www.")
+            if (urlHost != baseHost && !urlHost.endsWith(".$baseHost")) return false
+            val path = parsed.encodedPath.lowercase(Locale.US).trimEnd('/')
+            return path.isBlank() ||
+                path == "/objects" ||
+                path.startsWith("/objects/") ||
+                path == "/admin" ||
+                (path.startsWith("/admin/") && !path.contains("payment") && !path.contains("checkout")) ||
+                path == "/login" ||
+                path == "/signin" ||
+                path == "/logout" ||
+                path == "/register" ||
+                path == "/dashboard" ||
+                path == "/events" ||
+                path == "/history" ||
+                path == "/reports" ||
+                path.startsWith("/authentication") ||
+                path.startsWith("/password_reminder") ||
+                path.startsWith("/password/remind")
+        }
+
         internal fun normalizePaymentUrl(raw: String?, baseGatewayUrl: String): String? {
             val trimmed = raw?.trim().orEmpty()
             if (trimmed.isBlank()) return null
@@ -7920,13 +8146,15 @@ class GpswoxApiClient {
                 return null
             }
             val cleanBase = baseGatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
-            return when {
+            val resolved = when {
                 lower.startsWith("http://") || lower.startsWith("https://") -> trimmed
                 trimmed.startsWith("//") -> "https:$trimmed"
                 trimmed.startsWith("/") -> "$cleanBase$trimmed"
                 !trimmed.contains(" ") && trimmed.contains("/") -> "$cleanBase/$trimmed"
                 else -> null
-            }
+            } ?: return null
+            if (isNonBillingPortalUrl(resolved, cleanBase)) return null
+            return resolved
         }
 
         internal fun extractPaymentUrlFromJson(

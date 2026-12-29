@@ -325,7 +325,7 @@ internal object BillingFormParser {
                 }
             }
 
-            val method = if (rawMethod == "GET" || (rawMethod.isBlank() && formCsrf.isNullOrBlank())) "GET" else "POST"
+            val method = if (rawMethod.equals("POST", ignoreCase = true)) "POST" else "GET"
             candidates += score to BillingFormSubmission(
                 actionUrl = resolvedAction,
                 method = method,
