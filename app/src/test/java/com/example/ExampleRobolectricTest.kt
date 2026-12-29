@@ -936,6 +936,31 @@ class ExampleRobolectricTest {
         assertEquals("01771777389", recovered.savedAccounts.first().email)
         assertEquals(PRIMARY_PORTAL_URL, recovered.savedAccounts.first().gatewayUrl)
     }
+
+    @Test
+    fun `extractPaymentUrlFromJson handles camelCase PayStation URLs and rejects portal shell`() {
+        val base = "https://moveongps.com"
+        val camelJson = org.json.JSONObject(
+            """{"status":1,"paymentUrl":"https://api.paystation.com.bd/checkout/DBILL-462-416"}"""
+        )
+        assertEquals(
+            "https://api.paystation.com.bd/checkout/DBILL-462-416",
+            com.example.data.GpswoxApiClient.extractPaymentUrlFromJson(camelJson, base)
+        )
+
+        val nestedJson = org.json.JSONObject(
+            """{"status":1,"data":{"payStationUrl":"https://api.paystation.com.bd/checkout/DBILL-999-111"}}"""
+        )
+        assertEquals(
+            "https://api.paystation.com.bd/checkout/DBILL-999-111",
+            com.example.data.GpswoxApiClient.extractPaymentUrlFromJson(nestedJson, base)
+        )
+
+        val portalShellJson = org.json.JSONObject(
+            """{"status":1,"redirect_url":"https://moveongps.com/objects"}"""
+        )
+        assertNull(com.example.data.GpswoxApiClient.extractPaymentUrlFromJson(portalShellJson, base))
+    }
 }
 
 

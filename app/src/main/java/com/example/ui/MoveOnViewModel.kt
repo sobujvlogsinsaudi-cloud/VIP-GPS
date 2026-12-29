@@ -3609,6 +3609,42 @@ class MoveOnViewModel(
         _paymentCheckoutState.value = PaymentCheckoutState.Resolving(label = label)
 
         billingJob = viewModelScope.launch {
+            val apiOutcome = runCatching {
+                apiClient.resolveDirectApiPaymentGatewayOutcome(
+                    gatewayUrl = base,
+                    apiHash = apiHash,
+                    vehicles = vehicles,
+                    periodMonths = periodMonths
+                )
+            }.getOrElse {
+                GpswoxApiClient.DirectPaymentGatewayOutcome()
+            }
+
+            if (!apiOutcome.url.isNullOrBlank()) {
+                if (!apiOutcome.usedExternalGateway) {
+                    runCatching {
+                        apiClient.ensureWebSession(
+                            gatewayUrl = base,
+                            identifier = prefs.savedEmail,
+                            password = resolvedPassword,
+                            apiHash = apiHash
+                        )
+                    }
+                }
+                val cookies = apiClient.getSessionCookieHeaders(base)
+                _paymentCheckoutState.value = PaymentCheckoutState.Ready(
+                    checkoutUrl = apiOutcome.url,
+                    label = label,
+                    sessionCookies = cookies,
+                    cookieBaseUrl = base,
+                    vehicles = vehicles,
+                    periodMonths = periodMonths,
+                    autoLoginIdentifier = prefs.savedEmail.trim(),
+                    autoLoginPassword = resolvedPassword
+                )
+                return@launch
+            }
+
             runCatching {
                 apiClient.ensureWebSession(
                     gatewayUrl = base,
@@ -3617,19 +3653,22 @@ class MoveOnViewModel(
                     apiHash = apiHash
                 )
             }
-            val resolvedUrl = runCatching {
-                apiClient.resolveDirectPaymentGatewayUrl(
+            val webOutcome = runCatching {
+                apiClient.resolvePortalWebPaymentGatewayOutcome(
                     gatewayUrl = base,
                     apiHash = apiHash,
                     vehicles = vehicles,
-                    periodMonths = periodMonths
+                    periodMonths = periodMonths,
+                    priorServerError = apiOutcome.serverError
                 )
-            }.getOrNull()
+            }.getOrElse {
+                GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)
+            }
 
-            if (!resolvedUrl.isNullOrBlank()) {
+            if (!webOutcome.url.isNullOrBlank()) {
                 val cookies = apiClient.getSessionCookieHeaders(base)
                 _paymentCheckoutState.value = PaymentCheckoutState.Ready(
-                    checkoutUrl = resolvedUrl,
+                    checkoutUrl = webOutcome.url,
                     label = label,
                     sessionCookies = cookies,
                     cookieBaseUrl = base,
@@ -3639,11 +3678,17 @@ class MoveOnViewModel(
                     autoLoginPassword = resolvedPassword
                 )
             } else {
+                val serverErr = webOutcome.serverError?.takeIf { it.isNotBlank() }
+                val fallbackMsg = if (isBangla) {
+                    "সার্ভার থেকে সরাসরি পেমেন্ট গেটওয়ে লিংক পাওয়া যায়নি। দয়া করে সার্ভারে পেমেন্ট API/গেটওয়ে কনফিগারেশন যাচাই করে আবার চেষ্টা করুন।"
+                } else {
+                    "Could not get the direct payment gateway link from the server. Please verify the payment API/gateway configuration and try again."
+                }
                 _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
-                    message = if (isBangla) {
-                        "সার্ভার থেকে সরাসরি পেমেন্ট গেটওয়ে লিংক পাওয়া যায়নি। দয়া করে সার্ভারে পেমেন্ট API/গেটওয়ে কনফিগারেশন যাচাই করে আবার চেষ্টা করুন।"
+                    message = if (serverErr != null) {
+                        if (isBangla) "সার্ভার বার্তা: $serverErr" else "Server message: $serverErr"
                     } else {
-                        "Could not get the direct payment gateway link from the server. Please verify the payment API/gateway configuration and try again."
+                        fallbackMsg
                     },
                     vehicles = vehicles,
                     periodMonths = periodMonths

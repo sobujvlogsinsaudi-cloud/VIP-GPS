@@ -1889,4 +1889,73 @@ class ExampleUnitTest {
         assertTrue(loginRedirectJs.contains("findBestDomBillingTrigger"))
         assertTrue(loginRedirectJs.contains("probeBillingRoutesInWebView"))
     }
+
+    @Test
+    fun `buildCleanApiPaymentParams separates clean numeric, text period, multi comma, and legacy minimal modes`() {
+        val single = listOf(testVehicle(id = 458L, name = "A").copy(imei = "353612098765432"))
+        val multi = listOf(testVehicle(id = 101L, name = "V1"), testVehicle(id = 102L, name = "V2"))
+
+        val cleanSingleYear = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC,
+            includePostArrayAliases = false
+        )
+        assertTrue(cleanSingleYear.contains("user_api_hash" to "hash123"))
+        assertTrue(cleanSingleYear.contains("device_id" to "458"))
+        assertTrue(cleanSingleYear.contains("imei" to "353612098765432"))
+        assertTrue(cleanSingleYear.contains("months" to "12"))
+        assertTrue(cleanSingleYear.contains("period" to "12"))
+        assertTrue(cleanSingleYear.contains("duration" to "12"))
+        assertTrue(cleanSingleYear.contains("years" to "1"))
+        assertFalse(cleanSingleYear.any { it.second == "year" || it.second == "month" })
+
+        val textYear = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.TEXT_PERIOD,
+            includePostArrayAliases = false
+        )
+        assertTrue(textYear.contains("period" to "yearly"))
+        assertTrue(textYear.contains("duration" to "year"))
+        assertTrue(textYear.contains("billing_cycle" to "yearly"))
+        assertTrue(textYear.contains("plan" to "12"))
+
+        val cleanMulti = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = multi,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC,
+            includePostArrayAliases = true
+        )
+        assertFalse(cleanMulti.any { it.first == "device_id" })
+        assertTrue(cleanMulti.contains("device_ids" to "101,102"))
+        assertTrue(cleanMulti.contains("ids" to "101,102"))
+        assertTrue(cleanMulti.contains("devices[]" to "101"))
+        assertTrue(cleanMulti.contains("device_ids[]" to "102"))
+        assertTrue(cleanMulti.contains("ids[]" to "102"))
+
+        val commaMulti = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = multi,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_DEVICE_COMMA,
+            includePostArrayAliases = false
+        )
+        assertTrue(commaMulti.contains("device_id" to "101,102"))
+        assertTrue(commaMulti.contains("devices" to "101,102"))
+        assertTrue(commaMulti.contains("months" to "12"))
+
+        val legacySingle = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.LEGACY_MINIMAL,
+            includePostArrayAliases = false
+        )
+        assertEquals(3, legacySingle.size)
+        assertFalse(legacySingle.any { it.first == "months" || it.first == "duration" })
+    }
 }

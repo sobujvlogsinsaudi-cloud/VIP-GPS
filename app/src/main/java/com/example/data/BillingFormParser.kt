@@ -81,6 +81,77 @@ internal object BillingFormParser {
         return params
     }
 
+    internal enum class ApiPayParamMode {
+        CLEAN_NUMERIC,
+        TEXT_PERIOD,
+        MULTI_DEVICE_COMMA,
+        LEGACY_MINIMAL
+    }
+
+    internal fun buildCleanApiPaymentParams(
+        apiHash: String,
+        vehicles: List<FleetVehicle>,
+        periodMonths: Int?,
+        mode: ApiPayParamMode,
+        includePostArrayAliases: Boolean
+    ): List<Pair<String, String>> {
+        val params = mutableListOf<Pair<String, String>>()
+        if (apiHash.isNotBlank()) {
+            params += "user_api_hash" to apiHash
+        }
+        val primary = vehicles.firstOrNull()
+        val idsCsv = vehicles.joinToString(",") { it.id.toString() }
+        when {
+            vehicles.size == 1 && primary != null -> {
+                params += "device_id" to primary.id.toString()
+                if (primary.imei.isNotBlank()) {
+                    params += "imei" to primary.imei
+                }
+            }
+            vehicles.size > 1 -> {
+                if (mode == ApiPayParamMode.MULTI_DEVICE_COMMA) {
+                    params += "device_id" to idsCsv
+                    params += "device_ids" to idsCsv
+                    params += "devices" to idsCsv
+                    params += "ids" to idsCsv
+                } else {
+                    params += "device_ids" to idsCsv
+                    params += "ids" to idsCsv
+                    vehicles.forEach { v ->
+                        params += "devices[]" to v.id.toString()
+                        if (includePostArrayAliases) {
+                            params += "device_ids[]" to v.id.toString()
+                            params += "ids[]" to v.id.toString()
+                        }
+                    }
+                }
+            }
+        }
+        if (mode != ApiPayParamMode.LEGACY_MINIMAL && periodMonths != null && periodMonths > 0) {
+            val isYear = periodMonths >= 12
+            when (mode) {
+                ApiPayParamMode.CLEAN_NUMERIC, ApiPayParamMode.MULTI_DEVICE_COMMA -> {
+                    params += "months" to periodMonths.toString()
+                    params += "period" to periodMonths.toString()
+                    params += "duration" to periodMonths.toString()
+                    if (isYear) {
+                        params += "years" to (periodMonths / 12).coerceAtLeast(1).toString()
+                    }
+                }
+                ApiPayParamMode.TEXT_PERIOD -> {
+                    params += "months" to periodMonths.toString()
+                    params += "period" to if (isYear) "yearly" else "monthly"
+                    params += "duration" to if (isYear) "year" else "month"
+                    params += "type" to if (isYear) "yearly" else "monthly"
+                    params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+                    params += "plan" to if (isYear) "12" else "1"
+                }
+                ApiPayParamMode.LEGACY_MINIMAL -> Unit
+            }
+        }
+        return params
+    }
+
     internal fun extractBillingFormSubmissions(
         html: String,
         pageUrl: String,

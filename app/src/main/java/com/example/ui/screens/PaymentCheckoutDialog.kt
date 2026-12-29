@@ -1412,7 +1412,7 @@ internal fun buildPortalLoginRedirectJs(
               if (!hasOpenBillingModalNow() && isAdminOrObjects && window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onPortalShellBlocked === 'function') {
                 window.VipGpsCheckoutBridge.onPortalShellBlocked(window.location.pathname || '/objects');
               }
-            }, 1800);
+            }, 3500);
           }
         });
         return;
@@ -1426,7 +1426,7 @@ internal fun buildPortalLoginRedirectJs(
             if (!hasOpenBillingModalNow() && isAdminOrObjects && window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onPortalShellBlocked === 'function') {
               window.VipGpsCheckoutBridge.onPortalShellBlocked(window.location.pathname || '/objects');
             }
-          }, 1200);
+          }, 2500);
         }
       });
     }
