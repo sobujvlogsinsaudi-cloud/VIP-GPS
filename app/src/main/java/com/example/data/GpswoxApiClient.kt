@@ -187,6 +187,10 @@ class GpswoxApiClient {
         return runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw)
     }
 
+    fun clearResolvedPaymentCache() {
+        paymentUrlCache.clear()
+    }
+
     fun clearPaymentUrlCache() {
         paymentUrlCache.clear()
         verifiedWebSessionHosts.clear()
@@ -6614,11 +6618,15 @@ class GpswoxApiClient {
         val primaryVehicle = vehicles.firstOrNull()
         val idsCsv = vehicles.joinToString(",") { it.id.toString() }
 
-        // Only short-circuit to a device's pre-populated paymentUrl for single-vehicle default (1-month) checkout.
-        // For 1-year (periodMonths > 1) or multi-vehicle payments, always resolve/submit with the requested period & IDs.
+        // Only short-circuit immediately if the device already carries an external payment gateway URL.
+        // Same-host portal URLs must be probed through probePaymentCandidate so forms/redirects resolve to PayStation.
+        val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.")
         if (vehicles.size == 1 && (periodMonths == null || periodMonths <= 1)) {
             normalizePaymentUrl(primaryVehicle?.paymentUrl, base)?.let { direct ->
-                return@withContext appendPaymentParams(direct, base, vehicles, periodMonths)
+                val directHost = direct.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.")
+                if (baseHost != null && directHost != null && directHost != baseHost && !directHost.endsWith(".$baseHost")) {
+                    return@withContext direct
+                }
             }
         }
 
@@ -7274,7 +7282,7 @@ class GpswoxApiClient {
         postBody: okhttp3.RequestBody? = null,
         vehicles: List<FleetVehicle> = emptyList(),
         periodMonths: Int? = null,
-        allowFormResolution: Boolean = true,
+        formResolutionDepth: Int = 2,
         refererUrl: String? = null,
         csrfToken: String? = null
     ): String? = runCatching {
@@ -7344,7 +7352,7 @@ class GpswoxApiClient {
                     lower.contains("page you are looking for") ||
                     lower.contains("whoops, looks like something went wrong")
                 if (looksHtml && !looksLikeLoginOrError && !isNonBillingPortalUrl(currentUrl.toString(), base)) {
-                    val forms = if (allowFormResolution) {
+                    val forms = if (formResolutionDepth > 0) {
                         BillingFormParser.extractBillingFormSubmissions(
                             html = raw,
                             pageUrl = currentUrl.toString(),
@@ -7364,17 +7372,18 @@ class GpswoxApiClient {
                                 base = base,
                                 refererUrl = currentUrl.toString(),
                                 vehicles = vehicles,
-                                periodMonths = periodMonths
+                                periodMonths = periodMonths,
+                                nextDepth = formResolutionDepth - 1
                             )
                             if (!submitted.isNullOrBlank() && !isNonBillingPortalUrl(submitted, base)) {
-                                return@runCatching submitted
+                               return@runCatching submitted
                             }
                         }
                     }
                     extractExternalGatewayFromHtml(raw, base)?.let { ext ->
                         if (!isNonBillingPortalUrl(ext, base)) return@runCatching ext
                     }
-                    if (allowFormResolution && !currentUrl.encodedPath.contains("/checkout", ignoreCase = true)) {
+                    if (formResolutionDepth > 0) {
                         extractBestPortalCheckoutLinkFromHtml(
                             html = raw,
                             pageUrl = currentUrl.toString(),
@@ -7384,7 +7393,10 @@ class GpswoxApiClient {
                         )?.let { checkoutHref ->
                             val parameterized = appendPaymentParams(checkoutHref, base, vehicles, periodMonths)
                             val linkHttp = parameterized.toHttpUrlOrNull()
-                            if (linkHttp != null && !isNonBillingPortalUrl(parameterized, base)) {
+                            if (linkHttp != null &&
+                                !isNonBillingPortalUrl(parameterized, base) &&
+                                linkHttp.encodedPath != currentUrl.encodedPath
+                            ) {
                                 val followed = probePaymentCandidate(
                                     probeClient = probeClient,
                                     httpUrl = linkHttp,
@@ -7392,7 +7404,7 @@ class GpswoxApiClient {
                                     acceptHtmlPage = true,
                                     vehicles = vehicles,
                                     periodMonths = periodMonths,
-                                    allowFormResolution = false,
+                                    formResolutionDepth = (formResolutionDepth - 1).coerceAtLeast(0),
                                     refererUrl = currentUrl.toString()
                                 )
                                 if (!followed.isNullOrBlank() && !isNonBillingPortalUrl(followed, base)) {
@@ -7418,7 +7430,8 @@ class GpswoxApiClient {
         base: String,
         refererUrl: String,
         vehicles: List<FleetVehicle> = emptyList(),
-        periodMonths: Int? = null
+        periodMonths: Int? = null,
+        nextDepth: Int = 1
     ): String? {
         if (isNonBillingPortalUrl(form.actionUrl, base)) return null
         val actionHttp = form.actionUrl.toHttpUrlOrNull() ?: return null
@@ -7438,7 +7451,7 @@ class GpswoxApiClient {
                 postBody = null,
                 vehicles = vehicles,
                 periodMonths = periodMonths,
-                allowFormResolution = false,
+                formResolutionDepth = nextDepth.coerceAtLeast(0),
                 refererUrl = refererUrl,
                 csrfToken = form.csrfToken
             )
@@ -7451,11 +7464,11 @@ class GpswoxApiClient {
             probeClient = probeClient,
             httpUrl = actionHttp,
             base = base,
-            acceptHtmlPage = false,
+            acceptHtmlPage = actionIsCheckout,
             postBody = postBody,
             vehicles = vehicles,
             periodMonths = periodMonths,
-            allowFormResolution = false,
+            formResolutionDepth = nextDepth.coerceAtLeast(0),
             refererUrl = refererUrl,
             csrfToken = form.csrfToken
         ) ?: probePaymentCandidate(
@@ -7466,22 +7479,30 @@ class GpswoxApiClient {
             postBody = null,
             vehicles = vehicles,
             periodMonths = periodMonths,
-            allowFormResolution = false,
+            formResolutionDepth = nextDepth.coerceAtLeast(0),
             refererUrl = refererUrl,
             csrfToken = form.csrfToken
         )
     }
 
-    private fun extractBestPortalCheckoutLinkFromHtml(
+    internal fun extractBestPortalCheckoutLinkFromHtml(
         html: String,
         pageUrl: String,
         base: String,
         vehicles: List<FleetVehicle> = emptyList(),
         periodMonths: Int? = null
     ): String? {
-        val anchorRegex = Regex(
-            """<(?:a|button|li|div)\b([^>]*\b(?:href|data-url|action)\s*=\s*["']([^"']+)["'][^>]*)>(.*?)</(?:a|button|li|div)>""",
+        val tagRegex = Regex(
+            """<(?:a|button|li|div|span)\b([^>]*)>(.*?)</(?:a|button|li|div|span)>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
+        )
+        val urlAttrRegex = Regex(
+            """\b(?:data-url|data-href|data-link|href|action)\s*=\s*["']([^"']+)["']""",
+            RegexOption.IGNORE_CASE
+        )
+        val onclickUrlRegex = Regex(
+            """\bonclick\s*=\s*["'][^"']*?(https?://[^"'\s)]+|/[a-zA-Z0-9_/\-.?=&%]+)[^"']*["']""",
+            RegexOption.IGNORE_CASE
         )
         val wantYear = (periodMonths ?: 1) >= 12
         var bestScore = 0
@@ -7501,11 +7522,17 @@ class GpswoxApiClient {
                 targetLower.contains("payments/checkout") ||
                 targetLower.contains("payments/subscriptions") ||
                 targetLower.contains("device_plans") ||
+                targetLower.contains("/subscriptions") ||
+                targetLower.contains("/billing") ||
                 targetLower.contains("global-track") ||
                 targetLower.contains("global_track") ||
                 targetLower.contains("sslcommerz") ||
                 targetLower.contains("bkash") ||
                 combined.contains("pay bill") ||
+                combined.contains("pay now") ||
+                combined.contains("topup") ||
+                combined.contains("top-up") ||
+                combined.contains("recharge") ||
                 combined.contains("renew") ||
                 combined.contains("subscription")
             if (!looksBilling) return
@@ -7528,12 +7555,20 @@ class GpswoxApiClient {
             }
         }
 
-        for (m in anchorRegex.findAll(html)) {
-            scoreCandidate(m.groupValues[2].trim(), "${m.groupValues[1]} ${m.groupValues[3]}")
+        for (m in tagRegex.findAll(html)) {
+            val attrs = m.groupValues[1]
+            val inner = m.groupValues[2]
+            val ctx = "$attrs $inner"
+            for (u in urlAttrRegex.findAll(attrs)) {
+                scoreCandidate(u.groupValues[1].trim(), ctx)
+            }
+            for (o in onclickUrlRegex.findAll(attrs)) {
+                scoreCandidate(o.groupValues[1].trim(), ctx)
+            }
         }
         if (bestResolved == null) {
             val attrRegex = Regex(
-                """(?:href|data-url|action)\s*=\s*["']([^"']*(?:payments/checkout|payments/subscriptions|device_plans|paystation|global[-_]?track[-_]?security)[^"']*)["']""",
+                """(?:href|data-url|data-href|action)\s*=\s*["']([^"']*(?:payments/checkout|payments/subscriptions|device_plans|subscriptions|billing|paystation|global[-_]?track[-_]?security)[^"']*)["']""",
                 RegexOption.IGNORE_CASE
             )
             for (m in attrRegex.findAll(html)) {

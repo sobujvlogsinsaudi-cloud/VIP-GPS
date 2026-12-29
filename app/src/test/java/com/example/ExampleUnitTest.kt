@@ -1850,5 +1850,43 @@ class ExampleUnitTest {
         )
         assertEquals(1, implicitGetSubs.size)
         assertEquals("GET", implicitGetSubs.first().method)
+
+        val multiFormPlanHtml = """
+            <html><body>
+              <form action="/payments/checkout" method="GET">
+                <input type="hidden" name="plan_id" value="1">
+                <button type="submit">1 Month Monthly Plan</button>
+              </form>
+              <form action="/payments/checkout" method="GET">
+                <input type="hidden" name="plan_id" value="12">
+                <button type="submit">1 Year 12 Months Annual Plan</button>
+              </form>
+            </body></html>
+        """.trimIndent()
+        val yearFirstForms = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = multiFormPlanHtml,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = base,
+            vehicles = listOf(testVehicle(id = 401L, name = "B")),
+            periodMonths = 12
+        )
+        assertTrue(yearFirstForms.isNotEmpty())
+        assertEquals("12", yearFirstForms.first().fields.firstOrNull { it.first == "plan_id" }?.second)
+        assertTrue(js.contains("findActiveBillingModal"))
+
+        val apiClient = GpswoxApiClient()
+        val navHtml = """
+            <html><body>
+              <a href="javascript:;" data-url="https://moveongps.com/payments/subscriptions" data-modal="subscriptions">Subscriptions</a>
+              <a href="/objects">Objects</a>
+            </body></html>
+        """.trimIndent()
+        assertEquals(
+            "https://moveongps.com/payments/subscriptions",
+            apiClient.extractBestPortalCheckoutLinkFromHtml(navHtml, "https://moveongps.com/objects", base)
+        )
+        assertTrue(loginRedirectJs.contains("VipGpsCheckoutBridge"))
+        assertTrue(loginRedirectJs.contains("findBestDomBillingTrigger"))
+        assertTrue(loginRedirectJs.contains("probeBillingRoutesInWebView"))
     }
 }

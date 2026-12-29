@@ -132,6 +132,26 @@ internal object BillingFormParser {
             if (combinedLower.contains("device") || combinedLower.contains("vehicle") || combinedLower.contains("object")) {
                 score += 15
             }
+            if (periodMonths != null && periodMonths > 0) {
+                val wantYearForm = periodMonths >= 12
+                val mentionsYearForm = combinedLower.contains("12 month") ||
+                    combinedLower.contains("12 months") ||
+                    combinedLower.contains("1 year") ||
+                    combinedLower.contains("yearly") ||
+                    combinedLower.contains("annual") ||
+                    combinedLower.contains("১২ মাস") ||
+                    combinedLower.contains("১ বছর")
+                val mentionsMonthForm = (combinedLower.contains("1 month") ||
+                    combinedLower.contains("monthly") ||
+                    combinedLower.contains("১ মাস")) && !combinedLower.contains("12")
+                if (wantYearForm) {
+                    if (mentionsYearForm) score += 120
+                    if (mentionsMonthForm) score -= 80
+                } else {
+                    if (mentionsMonthForm) score += 90
+                    if (mentionsYearForm) score -= 80
+                }
+            }
             if (score <= 0) continue
 
             val fields = mutableListOf<Pair<String, String>>()

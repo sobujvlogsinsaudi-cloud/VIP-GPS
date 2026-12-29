@@ -7,6 +7,7 @@ import android.net.Uri
 import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.JavascriptInterface
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -56,6 +57,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -426,6 +428,8 @@ private fun DirectGatewayWebCheckout(
     var isLoading by remember(state.checkoutUrl) { mutableStateOf(true) }
     var completionNotified by remember(state.checkoutUrl) { mutableStateOf(false) }
     var webViewAlive by remember { mutableStateOf(true) }
+    val latestOnGatewayPageError by rememberUpdatedState(onGatewayPageError)
+    val latestIsBangla by rememberUpdatedState(isBangla)
 
     val webView = remember(context) {
         runCatching {
@@ -453,6 +457,25 @@ private fun DirectGatewayWebCheckout(
                 val cookieManager = CookieManager.getInstance()
                 cookieManager.setAcceptCookie(true)
                 cookieManager.setAcceptThirdPartyCookies(this, true)
+                addJavascriptInterface(
+                    object {
+                        @JavascriptInterface
+                        fun onPortalShellBlocked(blockedPath: String?) {
+                            post {
+                                if (!webViewAlive) return@post
+                                val cleanPath = blockedPath?.trim().orEmpty().ifBlank { "/objects" }
+                                latestOnGatewayPageError(
+                                    if (latestIsBangla) {
+                                        "সার্ভার থেকে এই অ্যাকাউন্টের পেমেন্ট লিংকটি সরাসরি পেমেন্ট গেটওয়েতে না গিয়ে $cleanPath পেজে রিডাইরেক্ট হচ্ছে। দয়া করে সার্ভারে PayStation / পেমেন্ট পারমিশন যাচাই করে আবার চেষ্টা করুন।"
+                                    } else {
+                                        "The server redirected billing back to $cleanPath instead of opening the PayStation gateway. Please check the account billing permission or server gateway configuration and retry."
+                                    }
+                                )
+                            }
+                        }
+                    },
+                    "VipGpsCheckoutBridge"
+                )
             }
         }.getOrNull()
     }
@@ -675,13 +698,11 @@ private fun DirectGatewayWebCheckout(
                             password = state.autoLoginPassword
                         )
                         runCatching { view?.evaluateJavascript(loginRedirectJs, null) }
-                        if (state.vehicles.isNotEmpty() || (state.periodMonths != null && state.periodMonths > 0)) {
-                            val helperJs = buildBillingCheckoutHelperJs(
-                                vehicles = state.vehicles,
-                                periodMonths = state.periodMonths
-                            )
-                            runCatching { view?.evaluateJavascript(helperJs, null) }
-                        }
+                        val helperJs = buildBillingCheckoutHelperJs(
+                            vehicles = state.vehicles,
+                            periodMonths = state.periodMonths
+                        )
+                        runCatching { view?.evaluateJavascript(helperJs, null) }
                     }
                     runCatching {
                         view?.evaluateJavascript(
@@ -822,10 +843,33 @@ internal fun buildBillingCheckoutHelperJs(
       path.indexOf('device_plans') !== -1 || path.indexOf('global-track-security') !== -1 ||
       path.indexOf('global_track_security') !== -1);
 
+    function findActiveBillingModal() {
+      var modals = document.querySelectorAll('.modal.in, .modal.show');
+      for (var mi = 0; mi < modals.length; mi++) {
+        var mod = modals[mi];
+        var mHtml = ((mod.innerHTML || '') + ' ' + (mod.innerText || '')).toLowerCase();
+        if (mHtml.indexOf('payment') !== -1 || mHtml.indexOf('checkout') !== -1 ||
+            mHtml.indexOf('paystation') !== -1 || mHtml.indexOf('global track') !== -1 ||
+            mHtml.indexOf('subscri') !== -1 || mHtml.indexOf('plan') !== -1) {
+          return mod;
+        }
+      }
+      return null;
+    }
+
+    var activeBillingModal = isAdminOrObjects ? findActiveBillingModal() : null;
+
     function unblockBillingLoadingCurtain() {
       try {
-        var hasContent = !!document.querySelector('form, table, .panel, .modal, .card, select, button, a[href*="pay"], a[href*="checkout"]');
-        if (!isBillingPage && !hasContent) return;
+        activeBillingModal = isAdminOrObjects ? findActiveBillingModal() : null;
+        var hasContent = !!document.querySelector('form, table, .panel, .modal.in, .modal.show, .card, select, button, a[href*="pay"], a[href*="checkout"]');
+        if (!isBillingPage && !activeBillingModal && !hasContent) return;
+        if ((isBillingPage || activeBillingModal) && !document.getElementById('__vipGpsHideLoader')) {
+          var hideLoaderCss = document.createElement('style');
+          hideLoaderCss.id = '__vipGpsHideLoader';
+          hideLoaderCss.textContent = '#loading,.loading-overlay,.preloader,.page-loader{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}';
+          (document.head || document.documentElement).appendChild(hideLoaderCss);
+        }
         var curtains = document.querySelectorAll('#loading, .loading-overlay, .preloader, .page-loader');
         for (var ci = 0; ci < curtains.length; ci++) {
           var el = curtains[ci];
@@ -845,12 +889,7 @@ internal fun buildBillingCheckoutHelperJs(
       } catch (e) {}
     }
 
-    unblockBillingLoadingCurtain();
-    if (!isBillingPage) return;
-
-    var applyKey = targetIds.join(',') + '|' + targetMonths + '|' + window.location.pathname;
-    if (window.__vipGpsCheckoutApplied === applyKey) return;
-    window.__vipGpsCheckoutApplied = applyKey;
+    var applyKey = targetIds.join(',') + '|' + targetMonths + '|' + window.location.pathname + '|' + window.location.search + '|' + (activeBillingModal ? 'modal' : 'page');
 
     function fireEvents(el) {
       try {
@@ -861,6 +900,8 @@ internal fun buildBillingCheckoutHelperJs(
 
     function applySelections() {
       unblockBillingLoadingCurtain();
+      if (!isBillingPage && !activeBillingModal) return;
+      var rootScope = activeBillingModal || document;
       if (targetIds.length > 0) {
         var idSet = {};
         for (var i = 0; i < targetIds.length; i++) idSet[String(targetIds[i])] = true;
@@ -868,7 +909,7 @@ internal fun buildBillingCheckoutHelperJs(
         for (var j = 0; j < targetImeis.length; j++) imeiSet[String(targetImeis[j]).toLowerCase()] = true;
 
         var deviceCheckboxes = [];
-        var cbs = document.querySelectorAll('input[type="checkbox"]');
+        var cbs = rootScope.querySelectorAll('input[type="checkbox"]');
         for (var k = 0; k < cbs.length; k++) {
           var cb = cbs[k];
           var name = (cb.getAttribute('name') || '').toLowerCase();
@@ -903,7 +944,7 @@ internal fun buildBillingCheckoutHelperJs(
           }
         }
 
-        var multiSelects = document.querySelectorAll('select[multiple]');
+        var multiSelects = rootScope.querySelectorAll('select[multiple]');
         for (var s = 0; s < multiSelects.length; s++) {
           var sel = multiSelects[s];
           var sName = (sel.getAttribute('name') || '').toLowerCase();
@@ -926,7 +967,7 @@ internal fun buildBillingCheckoutHelperJs(
           }
         }
 
-        var hiddenIds = document.querySelectorAll('input[name="device_ids"], input[name="devices"]');
+        var hiddenIds = rootScope.querySelectorAll('input[name="device_ids"], input[name="devices"]');
         for (var h = 0; h < hiddenIds.length; h++) {
           hiddenIds[h].value = targetIds.join(',');
           fireEvents(hiddenIds[h]);
@@ -954,7 +995,7 @@ internal fun buildBillingCheckoutHelperJs(
           }
         }
 
-        var selects = document.querySelectorAll('select:not([multiple])');
+        var selects = rootScope.querySelectorAll('select:not([multiple])');
         for (var ps = 0; ps < selects.length; ps++) {
           var pSel = selects[ps];
           var bestIdx = -1;
@@ -971,7 +1012,7 @@ internal fun buildBillingCheckoutHelperJs(
           }
         }
 
-        var radios = document.querySelectorAll('input[type="radio"]');
+        var radios = rootScope.querySelectorAll('input[type="radio"]');
         var bestRadio = null;
         var bestRadioScore = -1;
         for (var r = 0; r < radios.length; r++) {
@@ -987,7 +1028,7 @@ internal fun buildBillingCheckoutHelperJs(
           try { bestRadio.click(); } catch (e) {}
         }
 
-        var planControls = document.querySelectorAll('[data-months], [data-duration], [data-plan-id], button[data-period], a[data-period], .plan-option, .nav-link');
+        var planControls = rootScope.querySelectorAll('[data-months], [data-duration], [data-plan-id], button[data-period], a[data-period], .plan-option, .nav-link');
         var bestBtn = null;
         var bestBtnScore = -1;
         for (var b = 0; b < planControls.length; b++) {
@@ -1008,7 +1049,7 @@ internal fun buildBillingCheckoutHelperJs(
         if (c.indexOf('paystation') !== -1) return 120;
         return -1;
       }
-      var gwSelects = document.querySelectorAll('select[name*="gateway"], select[name*="method"], select[name*="provider"], select[name*="channel"]');
+      var gwSelects = rootScope.querySelectorAll('select[name*="gateway"], select[name*="method"], select[name*="provider"], select[name*="channel"]');
       for (var gs = 0; gs < gwSelects.length; gs++) {
         var gSel = gwSelects[gs];
         var gBest = -1;
@@ -1023,7 +1064,7 @@ internal fun buildBillingCheckoutHelperJs(
           fireEvents(gSel);
         }
       }
-      var gwRadios = document.querySelectorAll('input[type="radio"]');
+      var gwRadios = rootScope.querySelectorAll('input[type="radio"]');
       var bestGwRadio = null;
       var bestGwScore = -1;
       for (var gr = 0; gr < gwRadios.length; gr++) {
@@ -1039,7 +1080,7 @@ internal fun buildBillingCheckoutHelperJs(
         try { bestGwRadio.click(); } catch (e) {}
       }
 
-      var gwCards = document.querySelectorAll('.gateway-card, .payment-method, [data-gateway], [data-method], .nav-link, a[href*="checkout"], a[href*="paystation"]');
+      var gwCards = rootScope.querySelectorAll('.gateway-card, .payment-method, [data-gateway], [data-method], .nav-link, a[href*="checkout"], a[href*="paystation"]');
       var bestCard = null;
       var bestCardScore = -1;
       for (var gc = 0; gc < gwCards.length; gc++) {
@@ -1065,27 +1106,34 @@ internal fun buildBillingCheckoutHelperJs(
 
     function tryAutoAdvanceToGateway() {
       try {
-        if (path.indexOf('/checkout') !== -1) return;
+        unblockBillingLoadingCurtain();
+        if (!isBillingPage && !activeBillingModal) return;
+        var rootScope = activeBillingModal || document;
         var advKey = '__vipGpsAutoAdv_' + applyKey;
         try {
           if (window.sessionStorage.getItem(advKey)) return;
         } catch (e) {}
-        var submitCandidates = document.querySelectorAll(
+        var submitCandidates = rootScope.querySelectorAll(
           'a[href*="payments/checkout"], a[href*="paystation"], button[data-gateway], ' +
+          'a[href*="global-track"], a[href*="global_track"], ' +
           'form[action*="checkout"] button[type="submit"], form[action*="checkout"] input[type="submit"], ' +
-          'form[action*="pay"] button[type="submit"], form[action*="pay"] input[type="submit"]'
+          'form[action*="pay"] button[type="submit"], form[action*="pay"] input[type="submit"], ' +
+          'form[action*="subscri"] button[type="submit"], form[action*="subscri"] input[type="submit"]'
         );
         var bestAction = null;
         var bestActionScore = -1;
         for (var sa = 0; sa < submitCandidates.length; sa++) {
           var act = submitCandidates[sa];
-          var txt = ((act.getAttribute('href') || '') + ' ' + (act.innerText || act.value || '') + ' ' + (act.getAttribute('data-gateway') || '')).toLowerCase();
+          var formWrap = act.closest ? act.closest('form') : null;
+          var formText = formWrap ? ((formWrap.getAttribute('action') || '') + ' ' + (formWrap.innerText || '')) : '';
+          var txt = ((act.getAttribute('href') || '') + ' ' + (act.innerText || act.value || '') + ' ' +
+            (act.getAttribute('data-gateway') || '') + ' ' + formText).toLowerCase();
           if (txt.indexOf('cancel') !== -1 || txt.indexOf('back') !== -1 || txt.indexOf('close') !== -1 || txt.indexOf('logout') !== -1 || txt.indexOf('delete') !== -1) continue;
           var sc = 10;
           if (txt.indexOf('global track security') !== -1 || txt.indexOf('paystation') !== -1) sc += 150;
-          if (txt.indexOf('payments/checkout') !== -1) sc += 100;
+          if (txt.indexOf('payments/checkout') !== -1 || txt.indexOf('checkout') !== -1) sc += 100;
           if (targetMonths >= 12 && (txt.indexOf('12') !== -1 || txt.indexOf('year') !== -1 || txt.indexOf('annual') !== -1)) sc += 60;
-          if (targetMonths === 1 && (txt.indexOf('1 month') !== -1 || txt.indexOf('monthly') !== -1)) sc += 40;
+          if (targetMonths === 1 && (txt.indexOf('1 month') !== -1 || txt.indexOf('monthly') !== -1) && txt.indexOf('12') === -1) sc += 40;
           if (sc > bestActionScore) { bestActionScore = sc; bestAction = act; }
         }
         if (bestAction && bestActionScore >= 100) {
@@ -1095,13 +1143,21 @@ internal fun buildBillingCheckoutHelperJs(
       } catch (e) {}
     }
 
-    applySelections();
-    setTimeout(applySelections, 450);
+    if (isBillingPage || activeBillingModal) {
+      if (window.__vipGpsCheckoutApplied !== applyKey) {
+        window.__vipGpsCheckoutApplied = applyKey;
+        applySelections();
+        setTimeout(applySelections, 450);
+      }
+    }
     setTimeout(function() {
       applySelections();
       tryAutoAdvanceToGateway();
     }, 950);
-    setTimeout(applySelections, 2000);
+    setTimeout(function() {
+      applySelections();
+      tryAutoAdvanceToGateway();
+    }, 2000);
   } catch (e) {}
 })();
 """.trimIndent()
@@ -1147,6 +1203,12 @@ internal fun buildPortalLoginRedirectJs(
         var curtains = document.querySelectorAll('#loading, .loading-overlay, .preloader, .page-loader');
         var hasContent = !!document.querySelector('form, table, .panel, .modal.in, .modal.show, .card, select, button, a[href*="pay"], a[href*="checkout"]');
         if (forceHide || isBillingPage || (path.indexOf('/objects') === -1 && hasContent)) {
+          if (forceHide && !document.getElementById('__vipGpsHideLoader')) {
+            var hideCss = document.createElement('style');
+            hideCss.id = '__vipGpsHideLoader';
+            hideCss.textContent = '#loading,.loading-overlay,.preloader,.page-loader{display:none!important;visibility:hidden!important;opacity:0!important;pointer-events:none!important}';
+            (document.head || document.documentElement).appendChild(hideCss);
+          }
           for (var ci = 0; ci < curtains.length; ci++) {
             var el = curtains[ci];
             if (!el) continue;
@@ -1227,32 +1289,146 @@ internal fun buildPortalLoginRedirectJs(
     }
 
     var targetIsPortalShell = !targetCheckout || /\/(?:objects|admin|login)(?:[/?#]|$)/i.test(targetCheckout);
-    if (!isBillingPage && !targetIsPortalShell && !window.__vipGpsRedirectedToCheckout) {
+    function hasOpenBillingModalNow() {
+      var modals = document.querySelectorAll('.modal.in, .modal.show');
+      for (var mi = 0; mi < modals.length; mi++) {
+        var mod = modals[mi];
+        var mTxt = ((mod.innerHTML || '') + ' ' + (mod.innerText || '')).toLowerCase();
+        if (mTxt.indexOf('payment') !== -1 || mTxt.indexOf('checkout') !== -1 ||
+            mTxt.indexOf('paystation') !== -1 || mTxt.indexOf('global track') !== -1 ||
+            mTxt.indexOf('subscri') !== -1 || mTxt.indexOf('plan') !== -1) {
+          return true;
+        }
+      }
+      return false;
+    }
+
+    function findBestDomBillingTrigger() {
+      var els = document.querySelectorAll('a, button, li, [data-url], [data-href], [data-modal], [onclick]');
+      var bestUrl = null;
+      var bestEl = null;
+      var bestScore = 0;
+      for (var i = 0; i < els.length; i++) {
+        var el = els[i];
+        var rawCandidates = [
+          el.getAttribute('data-url') || '',
+          el.getAttribute('data-href') || '',
+          el.getAttribute('href') || ''
+        ];
+        var dm = (el.getAttribute('data-modal') || '').toLowerCase();
+        var oc = el.getAttribute('onclick') || '';
+        var ocMatch = oc.match(/https?:\/\/[^"'\s)]+|\/[a-zA-Z0-9_/\-.?=&%]+/);
+        if (ocMatch && ocMatch[0]) rawCandidates.push(ocMatch[0]);
+        var txt = (el.innerText || el.textContent || '').toLowerCase();
+        for (var ci = 0; ci < rawCandidates.length; ci++) {
+          var raw = (rawCandidates[ci] || '').trim();
+          if (!raw || raw === '#' || raw.toLowerCase().indexOf('javascript:') === 0) continue;
+          var low = raw.toLowerCase();
+          if (/\/(?:objects|admin|login|logout|events|history|reports)(?:[/?#]|$)/i.test(low)) continue;
+          var sc = 0;
+          if (low.indexOf('paystation') !== -1 || txt.indexOf('paystation') !== -1 || txt.indexOf('global track') !== -1) sc += 160;
+          if (low.indexOf('payments/checkout') !== -1) sc += 130;
+          if (low.indexOf('payments/subscriptions') !== -1 || low.indexOf('device_plans') !== -1) sc += 90;
+          if (low.indexOf('subscri') !== -1 || low.indexOf('payment') !== -1 || low.indexOf('billing') !== -1 || low.indexOf('checkout') !== -1) sc += 60;
+          if (dm.indexOf('subscri') !== -1 || dm.indexOf('payment') !== -1 || dm.indexOf('billing') !== -1 || dm.indexOf('plan') !== -1) sc += 40;
+          if (txt.indexOf('pay bill') !== -1 || txt.indexOf('subscription') !== -1 || txt.indexOf('billing') !== -1 || txt.indexOf('renew') !== -1) sc += 30;
+          if (sc > bestScore) {
+            bestScore = sc;
+            bestUrl = raw;
+            bestEl = el;
+          }
+        }
+      }
+      return bestScore >= 60 ? { url: bestUrl, el: bestEl } : null;
+    }
+
+    function probeBillingRoutesInWebView(onDone) {
+      if (typeof window.fetch !== 'function') { onDone(false); return; }
+      var routes = ['payments/subscriptions', 'payments/checkout', 'device_plans', 'subscriptions', 'billing'];
+      var idx = 0;
+      function nextRoute() {
+        if (idx >= routes.length) { onDone(false); return; }
+        var route = routes[idx++];
+        var url = window.location.origin + '/' + route;
+        window.fetch(url, { credentials: 'include', redirect: 'follow' })
+          .then(function(resp) {
+            var finalUrl = (resp && resp.url) ? String(resp.url) : '';
+            var isPortal = !finalUrl || /\/(?:objects|admin|login)(?:[/?#]|$)/i.test(finalUrl);
+            if (resp && resp.ok && !isPortal) {
+              return resp.text().then(function(html) {
+                var ext = html.match(/https?:\/\/[^\s"'<>]*(?:paystation|sslcommerz|bkash|nagad|aamarpay|shurjopay|uddoktapay)[^\s"'<>]*/i);
+                if (ext && ext[0]) {
+                  window.location.href = ext[0];
+                  onDone(true);
+                  return;
+                }
+                window.location.href = finalUrl;
+                onDone(true);
+              });
+            }
+            nextRoute();
+          })
+          .catch(function() { nextRoute(); });
+      }
+      nextRoute();
+    }
+
+    if (!isBillingPage && !hasOpenBillingModalNow() && !window.__vipGpsRedirectedToCheckout) {
       window.__vipGpsRedirectedToCheckout = true;
       var attemptKey = '__vipGpsCheckoutAttempts';
       var attempts = 0;
       try { attempts = parseInt(window.sessionStorage.getItem(attemptKey) || '0', 10) || 0; } catch (e) {}
-      if (attempts < 2) {
-        try { window.sessionStorage.setItem(attemptKey, String(attempts + 1)); } catch (e) {}
-        var gModal = window['$' + 'modal'];
-        if (attempts === 1 && gModal && typeof gModal.getModalContent === 'function') {
-          unblockLoadingCurtain(true);
-          try { gModal.getModalContent({ url: targetCheckout }); } catch (e) {}
-          return;
-        }
+
+      var domHit = findBestDomBillingTrigger();
+      var gModal = window['$' + 'modal'];
+      if (attempts === 0 && !targetIsPortalShell) {
+        try { window.sessionStorage.setItem(attemptKey, '1'); } catch (e) {}
         window.location.href = targetCheckout;
         return;
       }
+
+      if (attempts === 1) {
+        try { window.sessionStorage.setItem(attemptKey, '2'); } catch (e) {}
+        if (domHit && domHit.url) {
+          var triedDomKey = '__vipGpsTriedDom_' + domHit.url;
+          var alreadyDom = false;
+          try { alreadyDom = !!window.sessionStorage.getItem(triedDomKey); } catch (e) {}
+          if (!alreadyDom) {
+            try { window.sessionStorage.setItem(triedDomKey, '1'); } catch (e) {}
+            if (gModal && typeof gModal.getModalContent === 'function') {
+              unblockLoadingCurtain(true);
+              try { gModal.getModalContent({ url: domHit.url }); } catch (e) {}
+            } else if (domHit.el) {
+              try { domHit.el.click(); } catch (e) {}
+            } else {
+              window.location.href = domHit.url;
+              return;
+            }
+          }
+        }
+        probeBillingRoutesInWebView(function(navigated) {
+          if (!navigated) {
+            setTimeout(function() {
+              if (!hasOpenBillingModalNow() && isAdminOrObjects && window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onPortalShellBlocked === 'function') {
+                window.VipGpsCheckoutBridge.onPortalShellBlocked(window.location.pathname || '/objects');
+              }
+            }, 1800);
+          }
+        });
+        return;
+      }
+
       unblockLoadingCurtain(true);
       setTimeout(function() { unblockLoadingCurtain(true); }, 1000);
-      var gModal2 = window['$' + 'modal'];
-      if (gModal2 && typeof gModal2.getModalContent === 'function') {
-        try { gModal2.getModalContent({ url: targetCheckout }); } catch (e) {}
-      }
-      var triggers = document.querySelectorAll('a[href*="payment"], a[href*="subscri"], a[href*="checkout"], [data-url*="payment"], [data-url*="subscri"], [data-url*="checkout"]');
-      if (triggers && triggers.length > 0) {
-        try { triggers[0].click(); } catch (e) {}
-      }
+      probeBillingRoutesInWebView(function(navigated) {
+        if (!navigated) {
+          setTimeout(function() {
+            if (!hasOpenBillingModalNow() && isAdminOrObjects && window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onPortalShellBlocked === 'function') {
+              window.VipGpsCheckoutBridge.onPortalShellBlocked(window.location.pathname || '/objects');
+            }
+          }, 1200);
+        }
+      });
     }
   } catch (e) {}
 })();

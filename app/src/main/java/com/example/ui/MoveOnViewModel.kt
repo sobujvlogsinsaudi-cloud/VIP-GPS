@@ -3527,12 +3527,12 @@ class MoveOnViewModel(
     fun dismissPaymentCheckout() {
         billingJob?.cancel()
         billingJob = null
-        apiClient.clearPaymentUrlCache()
+        apiClient.clearResolvedPaymentCache()
         _paymentCheckoutState.value = PaymentCheckoutState.Idle
     }
 
     fun retryPaymentCheckout(vehicles: List<FleetVehicle>, periodMonths: Int?) {
-        apiClient.clearPaymentUrlCache()
+        apiClient.clearResolvedPaymentCache()
         openBillingForVehicles(vehicles, periodMonths)
     }
 
@@ -3541,7 +3541,7 @@ class MoveOnViewModel(
         periodMonths: Int?,
         reason: String
     ) {
-        apiClient.clearPaymentUrlCache()
+        apiClient.clearResolvedPaymentCache()
         _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
             message = reason,
             vehicles = vehicles,
@@ -3597,6 +3597,12 @@ class MoveOnViewModel(
         val label = "$baseLabel$periodSuffix"
 
         val resolvedPassword = resolveSessionPassword(prefs, base)
+        val liveWebViewCookie = runCatching {
+            CookieManager.getInstance().getCookie(base)
+        }.getOrNull()
+        if (!liveWebViewCookie.isNullOrBlank()) {
+            apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
+        }
 
         _selectedVehicleDetail.value = null
         billingJob?.cancel()

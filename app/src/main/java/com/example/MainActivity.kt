@@ -1055,7 +1055,7 @@ private fun MoreTabHost(
         onOpenVehicleEngineLock = viewModel::liveTrackVehicleForEngineLock,
         onOpenWebPortal = viewModel::openWebPortalTab,
         onOpenPayBill = { viewModel.openBillingInPortal(null) },
-        onPayVehicle = { vehicle -> viewModel.openBillingInPortal(vehicle) },
+        onPayVehicle = { vehicle -> viewModel.openPayBillPlanSheet(vehicle) },
         onPayVehicleWithPlan = viewModel::openBillingInPortal,
         onPayVehicles = { list -> viewModel.openBillingForVehicles(list, null) },
         onPayVehiclesWithPlan = viewModel::openBillingForVehicles,
