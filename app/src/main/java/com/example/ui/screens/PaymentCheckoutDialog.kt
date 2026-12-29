@@ -74,6 +74,9 @@ import com.example.data.FleetVehicle
 import com.example.ui.PaymentCheckoutState
 import com.example.ui.theme.PlusJakartaSansFontFamily
 import com.example.ui.theme.SpaceGroteskFontFamily
+import kotlin.coroutines.resume
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withTimeoutOrNull
 
 @Composable
 internal fun PaymentCheckoutDialog(
@@ -435,6 +438,8 @@ private fun DirectGatewayWebCheckout(
                     javaScriptEnabled = true
                     domStorageEnabled = true
                     databaseEnabled = true
+                    loadsImagesAutomatically = true
+                    blockNetworkImage = false
                     loadWithOverviewMode = true
                     useWideViewPort = true
                     setSupportZoom(true)
@@ -502,12 +507,24 @@ private fun DirectGatewayWebCheckout(
             cookieManager.setAcceptCookie(true)
             cookieManager.setAcceptThirdPartyCookies(webView, true)
             if (state.sessionCookies.isNotEmpty() && state.cookieBaseUrl.isNotBlank()) {
-                state.sessionCookies.forEach { cookieHeader ->
-                    cookieManager.setCookie(state.cookieBaseUrl, cookieHeader)
+                val targetCookieUrls = buildList {
+                    add(state.cookieBaseUrl)
+                    if (isSamePortalHostForCheckout(state.checkoutUrl, state.cookieBaseUrl) &&
+                        state.checkoutUrl != state.cookieBaseUrl
+                    ) {
+                        add(state.checkoutUrl)
+                    }
+                }
+                for (cookieHeader in state.sessionCookies) {
+                    for (cookieUrl in targetCookieUrls) {
+                        setCookieAsync(cookieManager, cookieUrl, cookieHeader)
+                    }
                 }
                 cookieManager.flush()
             }
-            webView.loadUrl(state.checkoutUrl)
+            if (webViewAlive) {
+                webView.loadUrl(state.checkoutUrl)
+            }
         }
     }
 
@@ -749,6 +766,16 @@ private fun DirectGatewayWebCheckout(
     }
 }
 
+private suspend fun setCookieAsync(cookieManager: CookieManager, url: String, value: String) {
+    withTimeoutOrNull(300L) {
+        suspendCancellableCoroutine { cont ->
+            cookieManager.setCookie(url, value) {
+                if (cont.isActive) cont.resume(Unit)
+            }
+        }
+    }
+}
+
 internal fun isSamePortalHostForCheckout(pageUrl: String?, portalBaseUrl: String): Boolean {
     val pageHost = runCatching { java.net.URI(pageUrl.orEmpty()).host?.lowercase()?.removePrefix("www.") }
         .getOrNull()?.takeIf { it.isNotBlank() } ?: return false
@@ -787,6 +814,36 @@ internal fun buildBillingCheckoutHelperJs(
     var targetIds = $idsJson;
     var targetImeis = $imeisJson;
     var targetMonths = $monthsVal;
+    var path = (window.location.pathname || '').toLowerCase();
+    var isBillingPage = path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
+      path.indexOf('/billing') !== -1 || path.indexOf('/checkout') !== -1 || path.indexOf('/pay') !== -1 ||
+      path.indexOf('global-track-security') !== -1 || path.indexOf('global_track_security') !== -1;
+
+    function unblockBillingLoadingCurtain() {
+      try {
+        var hasContent = !!document.querySelector('form, table, .panel, .modal, .card, select, button, a[href*="pay"], a[href*="checkout"]');
+        if (!isBillingPage && !hasContent) return;
+        var curtains = document.querySelectorAll('#loading, .loading-overlay, .preloader, .page-loader');
+        for (var ci = 0; ci < curtains.length; ci++) {
+          var el = curtains[ci];
+          if (!el) continue;
+          el.style.setProperty('display', 'none', 'important');
+          el.style.setProperty('visibility', 'hidden', 'important');
+          el.style.setProperty('opacity', '0', 'important');
+          el.style.setProperty('pointer-events', 'none', 'important');
+        }
+        if (document.body) document.body.classList.remove('loading');
+        if (isBillingPage && document.querySelectorAll('link[rel="stylesheet"], style').length === 0 && !document.getElementById('__vipGpsFallbackCss')) {
+          var st = document.createElement('style');
+          st.id = '__vipGpsFallbackCss';
+          st.textContent = 'body{font-family:sans-serif;padding:16px;background:#fff;color:#111;margin:0}form{display:flex;flex-direction:column;gap:12px}select,input,button,a.btn{font-size:15px;padding:10px 14px;border-radius:8px}button,.btn{background:#c81e2b;color:#fff;border:none;text-decoration:none;text-align:center;cursor:pointer}';
+          (document.head || document.documentElement).appendChild(st);
+        }
+      } catch (e) {}
+    }
+
+    unblockBillingLoadingCurtain();
+
     var applyKey = targetIds.join(',') + '|' + targetMonths + '|' + window.location.pathname;
     if (window.__vipGpsCheckoutApplied === applyKey) return;
     window.__vipGpsCheckoutApplied = applyKey;
@@ -799,6 +856,7 @@ internal fun buildBillingCheckoutHelperJs(
     }
 
     function applySelections() {
+      unblockBillingLoadingCurtain();
       if (targetIds.length > 0) {
         var idSet = {};
         for (var i = 0; i < targetIds.length; i++) idSet[String(targetIds[i])] = true;
@@ -852,10 +910,15 @@ internal fun buildBillingCheckoutHelperJs(
             if (idSet[String(opts[o].value || '').trim()]) { selMatched = true; break; }
           }
           if (selMatched) {
+            var changed = false;
             for (var o2 = 0; o2 < opts.length; o2++) {
-              opts[o2].selected = !!idSet[String(opts[o2].value || '').trim()];
+              var wantSel = !!idSet[String(opts[o2].value || '').trim()];
+              if (opts[o2].selected !== wantSel) {
+                opts[o2].selected = wantSel;
+                changed = true;
+              }
             }
-            fireEvents(sel);
+            if (changed) fireEvents(sel);
           }
         }
 
@@ -971,10 +1034,35 @@ internal fun buildBillingCheckoutHelperJs(
         fireEvents(bestGwRadio);
         try { bestGwRadio.click(); } catch (e) {}
       }
+
+      var gwCards = document.querySelectorAll('.gateway-card, .payment-method, [data-gateway], [data-method], .nav-link, a[href*="checkout"], a[href*="paystation"]');
+      var bestCard = null;
+      var bestCardScore = -1;
+      for (var gc = 0; gc < gwCards.length; gc++) {
+        var card = gwCards[gc];
+        var cTxt = (card.getAttribute('href') || '') + ' ' + (card.getAttribute('data-gateway') || '') + ' ' + (card.getAttribute('data-method') || '') + ' ' + (card.innerText || '');
+        var cSc = gwScore(cTxt);
+        if (cSc > bestCardScore) { bestCardScore = cSc; bestCard = card; }
+      }
+      if (bestCard && bestCardScore >= 120) {
+        var innerRad = bestCard.querySelector ? bestCard.querySelector('input[type="radio"]') : null;
+        if (innerRad && !innerRad.checked) {
+          innerRad.checked = true;
+          fireEvents(innerRad);
+          try { innerRad.click(); } catch (e) {}
+        } else if ((bestCard.className || '').toLowerCase().indexOf('nav-link') !== -1 || bestCard.getAttribute('data-toggle') === 'tab' || bestCard.getAttribute('data-bs-toggle') === 'tab') {
+          if ((bestCard.className || '').toLowerCase().indexOf('active') === -1) {
+            try { bestCard.click(); } catch (e) {}
+          }
+        }
+        bestCard.style.outline = '2px solid #16A34A';
+      }
     }
 
     applySelections();
     setTimeout(applySelections, 450);
+    setTimeout(applySelections, 1200);
+    setTimeout(applySelections, 2400);
   } catch (e) {}
 })();
 """.trimIndent()
@@ -1008,36 +1096,125 @@ internal fun buildPortalLoginRedirectJs(
     var userId = ${esc(identifier)};
     var passVal = ${esc(password)};
     var path = (window.location.pathname || '').toLowerCase();
-    var passInput = document.querySelector('input[type="password"]');
+    var isBillingPage = path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
+      path.indexOf('/billing') !== -1 || path.indexOf('/checkout') !== -1 || path.indexOf('/pay') !== -1 ||
+      path.indexOf('global-track-security') !== -1 || path.indexOf('global_track_security') !== -1;
+
+    function unblockLoadingCurtain(forceHide) {
+      try {
+        var curtains = document.querySelectorAll('#loading, .loading-overlay, .preloader, .page-loader');
+        var hasContent = !!document.querySelector('form, table, .panel, .modal.in, .modal.show, .card, select, button, a[href*="pay"], a[href*="checkout"]');
+        if (forceHide || isBillingPage || (path.indexOf('/objects') === -1 && hasContent)) {
+          for (var ci = 0; ci < curtains.length; ci++) {
+            var el = curtains[ci];
+            if (!el) continue;
+            el.style.setProperty('display', 'none', 'important');
+            el.style.setProperty('visibility', 'hidden', 'important');
+            el.style.setProperty('opacity', '0', 'important');
+            el.style.setProperty('pointer-events', 'none', 'important');
+          }
+          if (document.body) document.body.classList.remove('loading');
+        }
+      } catch (e) {}
+    }
+
+    if (isBillingPage) {
+      unblockLoadingCurtain(true);
+      setTimeout(function() { unblockLoadingCurtain(true); }, 450);
+      setTimeout(function() { unblockLoadingCurtain(true); }, 1200);
+      setTimeout(function() { unblockLoadingCurtain(true); }, 2400);
+    }
+
+    function isVisibleLoginInput(el) {
+      if (!el || el.disabled) return false;
+      var style = window.getComputedStyle ? window.getComputedStyle(el) : null;
+      if (style && (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0')) return false;
+      var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+      if (!(el.offsetParent !== null || (rect && rect.width > 0 && rect.height > 0))) return false;
+      var modal = el.closest ? el.closest('.modal') : null;
+      if (modal && !modal.classList.contains('in') && !modal.classList.contains('show')) return false;
+      var form = el.closest ? el.closest('form') : null;
+      var action = form ? (form.getAttribute('action') || '').toLowerCase() : '';
+      var isLoginRoute = path === '' || path === '/' || path.indexOf('login') !== -1 || path.indexOf('auth') !== -1 ||
+        action.indexOf('auth') !== -1 || action.indexOf('login') !== -1;
+      if (isLoginRoute) return true;
+      return !!(form && form.querySelector('input[name="login"], input[name="email"], input[name="username"]'));
+    }
+
+    function setReactSafe(el, value) {
+      if (!el) return;
+      try {
+        var setter = Object.getOwnPropertyDescriptor(window.HTMLInputElement.prototype, 'value').set;
+        if (setter) setter.call(el, value); else el.value = value;
+      } catch (e) {
+        el.value = value;
+      }
+      try {
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+        el.dispatchEvent(new Event('change', { bubbles: true }));
+      } catch (e) {}
+    }
+
+    var passInputs = document.querySelectorAll('input[type="password"]');
+    var passInput = null;
+    for (var pi = 0; pi < passInputs.length; pi++) {
+      if (isVisibleLoginInput(passInputs[pi])) { passInput = passInputs[pi]; break; }
+    }
+
     if (passInput && userId && passVal) {
       if (window.__vipGpsAutoLoginSubmitted) return;
       window.__vipGpsAutoLoginSubmitted = true;
+      unblockLoadingCurtain(true);
       var form = passInput.closest ? passInput.closest('form') : document.querySelector('form');
       var userInput = (form || document).querySelector('input[name="login"], input[name="email"], input[name="username"], input[type="email"], input[type="text"]');
-      if (userInput) {
-        userInput.value = userId;
-        userInput.dispatchEvent(new Event('input', { bubbles: true }));
-        userInput.dispatchEvent(new Event('change', { bubbles: true }));
-      }
-      passInput.value = passVal;
-      passInput.dispatchEvent(new Event('input', { bubbles: true }));
-      passInput.dispatchEvent(new Event('change', { bubbles: true }));
+      if (userInput) setReactSafe(userInput, userId);
+      setReactSafe(passInput, passVal);
       var rem = (form || document).querySelector('input[name="remember_me"], input[name="remember"]');
       if (rem) rem.checked = true;
-      if (form) {
-        setTimeout(function() { try { form.submit(); } catch (e) {} }, 120);
-      }
+      setTimeout(function() {
+        try {
+          var submitBtn = form ? form.querySelector('button[type="submit"], input[type="submit"]') : null;
+          if (submitBtn) {
+            submitBtn.click();
+          } else if (form) {
+            if (typeof form.requestSubmit === 'function') form.requestSubmit(); else form.submit();
+          }
+        } catch (e) {}
+      }, 150);
       return;
     }
-    var isBillingPage = path.indexOf('/payment') !== -1 || path.indexOf('/subscri') !== -1 ||
-      path.indexOf('/billing') !== -1 || path.indexOf('/checkout') !== -1 || path.indexOf('/pay') !== -1;
+
     if (!isBillingPage && targetCheckout && !window.__vipGpsRedirectedToCheckout) {
       window.__vipGpsRedirectedToCheckout = true;
-      window.location.href = targetCheckout;
+      var attemptKey = '__vipGpsCheckoutAttempts';
+      var attempts = 0;
+      try { attempts = parseInt(window.sessionStorage.getItem(attemptKey) || '0', 10) || 0; } catch (e) {}
+      if (attempts < 2) {
+        try { window.sessionStorage.setItem(attemptKey, String(attempts + 1)); } catch (e) {}
+        var gModal = window['$' + 'modal'];
+        if (attempts === 1 && gModal && typeof gModal.getModalContent === 'function') {
+          unblockLoadingCurtain(true);
+          try { gModal.getModalContent({ url: targetCheckout }); } catch (e) {}
+          return;
+        }
+        window.location.href = targetCheckout;
+        return;
+      }
+      unblockLoadingCurtain(true);
+      setTimeout(function() { unblockLoadingCurtain(true); }, 1000);
+      var gModal2 = window['$' + 'modal'];
+      if (gModal2 && typeof gModal2.getModalContent === 'function') {
+        try { gModal2.getModalContent({ url: targetCheckout }); } catch (e) {}
+      }
+      var triggers = document.querySelectorAll('a[href*="payment"], a[href*="subscri"], a[href*="checkout"], [data-url*="payment"], [data-url*="subscri"], [data-url*="checkout"]');
+      if (triggers && triggers.length > 0) {
+        try { triggers[0].click(); } catch (e) {}
+      }
     }
   } catch (e) {}
 })();
 """.trimIndent()
 }
+
 
 

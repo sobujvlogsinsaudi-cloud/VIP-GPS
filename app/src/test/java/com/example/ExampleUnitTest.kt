@@ -1742,6 +1742,8 @@ class ExampleUnitTest {
         assertTrue(js.contains("targetMonths = 12"))
         assertTrue(js.contains("global track security"))
         assertTrue(js.contains("paystation"))
+        assertTrue(js.contains("unblockBillingLoadingCurtain"))
+        assertTrue(js.contains("#loading"))
 
         val gatewayHtml = """
             <html>
@@ -1773,6 +1775,32 @@ class ExampleUnitTest {
         assertTrue(gwSubs.first().fields.contains("payment_method" to "global_track_security"))
         assertTrue(gwSubs.first().fields.contains("months" to "12"))
 
+        val competingFormsHtml = """
+            <html>
+              <body>
+                <form action="/payments/bkash/pay" method="POST">
+                  <input type="hidden" name="gateway" value="bkash">
+                  <button type="submit">Pay with bKash</button>
+                </form>
+                <form action="/payments/checkout" method="POST">
+                  <input type="hidden" name="gateway" value="global_track_security">
+                  <input type="checkbox" name="devices[]" value="301"> A
+                  <select name="months"><option value="12">12 Months</option></select>
+                  <button type="submit">Global Track Security</button>
+                </form>
+              </body>
+            </html>
+        """.trimIndent()
+        val multiFormSubs = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = competingFormsHtml,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = "https://moveongps.com",
+            vehicles = listOf(testVehicle(id = 301L, name = "A")),
+            periodMonths = 12
+        )
+        assertTrue(multiFormSubs.isNotEmpty())
+        assertEquals("https://moveongps.com/payments/checkout", multiFormSubs.first().actionUrl)
+
         val loginRedirectJs = com.example.ui.screens.buildPortalLoginRedirectJs(
             targetCheckoutUrl = "https://moveongps.com/payments/subscriptions?months=12",
             identifier = "global.t",
@@ -1782,5 +1810,9 @@ class ExampleUnitTest {
         assertTrue(loginRedirectJs.contains("\"global.t\""))
         assertTrue(loginRedirectJs.contains("\"pass\\\"word\""))
         assertTrue(loginRedirectJs.contains("input[name=\"login\"]"))
+        assertTrue(loginRedirectJs.contains("offsetParent"))
+        assertTrue(loginRedirectJs.contains("__vipGpsCheckoutAttempts"))
+        assertTrue(loginRedirectJs.contains("getModalContent"))
+        assertTrue(loginRedirectJs.contains("unblockLoadingCurtain"))
     }
 }

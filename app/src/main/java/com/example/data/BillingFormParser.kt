@@ -111,10 +111,17 @@ internal object BillingFormParser {
 
             var score = 0
             val actionLower = resolvedAction.lowercase(Locale.US)
-            if (actionLower.contains("checkout") || actionLower.contains("paystation") ||
-                actionLower.contains("order") || actionLower.contains("pay")
+            if (actionLower.contains("global_track") || actionLower.contains("global-track") ||
+                actionLower.contains("globaltrack") || combinedLower.contains("global track security") ||
+                combinedLower.contains("global_track_security") || combinedLower.contains("global-track-security")
             ) {
-                score += 40
+                score += 150
+            }
+            if (actionLower.contains("paystation") || combinedLower.contains("paystation")) {
+                score += 110
+            }
+            if (actionLower.contains("checkout") || actionLower.contains("order") || actionLower.contains("pay")) {
+                score += 45
             }
             if (actionLower.contains("subscri") || actionLower.contains("renew") || actionLower.contains("billing")) {
                 score += 25

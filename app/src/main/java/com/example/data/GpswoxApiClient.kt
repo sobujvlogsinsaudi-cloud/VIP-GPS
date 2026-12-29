@@ -6065,7 +6065,7 @@ class GpswoxApiClient {
         probeClient: OkHttpClient,
         base: String
     ): Boolean {
-        val checkPaths = listOf("payments/subscriptions", "objects")
+        val checkPaths = listOf("payments/subscriptions", "payments/checkout", "objects")
         for (path in checkPaths) {
             val ok = runCatching {
                 val req = Request.Builder()
@@ -6713,42 +6713,35 @@ class GpswoxApiClient {
             return@withContext finalized
         }
 
-        // Batch 2: probe web checkout routes with active session cookies
-        val webPaths = buildList {
-            val qsParts = BillingFormParser.buildPaymentParams(
-                apiHash = apiHash,
-                vehicles = vehicles,
-                periodMonths = periodMonths,
-                includePostArrayAliases = false
-            ).map { (k, v) -> "${android.net.Uri.encode(k)}=${android.net.Uri.encode(v)}" }
-            val qs = qsParts.joinToString("&")
-            val candidates = listOf(
-                "paystation",
-                "payments/order",
-                "payments/pay",
-                "payments/subscriptions",
-                "payments/checkout",
-                "payments/global-track-security",
-                "payments/global_track_security",
-                "global-track-security",
-                "global_track_security",
-                "subscriptions/pay",
-                "billing/pay",
-                "pay",
-                "checkout",
-                "payments",
-                "billing",
-                "subscriptions",
-                "global-scrutiny",
-                "global_scrutiny"
-            )
-            candidates.forEach { rel ->
+        // Batch 2: probe direct checkout/gateway routes first so portal wrapper pages don't cancel direct checkout probes
+        val qs = BillingFormParser.buildPaymentParams(
+            apiHash = apiHash,
+            vehicles = vehicles,
+            periodMonths = periodMonths,
+            includePostArrayAliases = false
+        ).joinToString("&") { (k, v) -> "${android.net.Uri.encode(k)}=${android.net.Uri.encode(v)}" }
+
+        val directCandidates = listOf(
+            "paystation",
+            "payments/checkout",
+            "payments/global-track-security",
+            "payments/global_track_security",
+            "global-track-security",
+            "global_track_security",
+            "payments/order",
+            "payments/pay",
+            "subscriptions/pay",
+            "billing/pay",
+            "checkout",
+            "pay"
+        )
+        val directWebPaths = buildList {
+            directCandidates.forEach { rel ->
                 if (qs.isNotBlank()) add("$rel?$qs")
                 add(rel)
             }
         }
-
-        val webResult = raceFirstNonNull(webPaths) { rel ->
+        val directWebResult = raceFirstNonNull(directWebPaths) { rel ->
             val httpUrl = "$base/$rel".toHttpUrlOrNull() ?: return@raceFirstNonNull null
             probePaymentCandidate(
                 probeClient = probeClient,
@@ -6759,8 +6752,41 @@ class GpswoxApiClient {
                 periodMonths = periodMonths
             )
         }
-        if (!webResult.isNullOrBlank()) {
-            val finalized = appendPaymentParams(webResult, base, vehicles, periodMonths)
+        if (!directWebResult.isNullOrBlank()) {
+            val finalized = appendPaymentParams(directWebResult, base, vehicles, periodMonths)
+            paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
+            PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
+            return@withContext finalized
+        }
+
+        // Batch 2B: probe portal billing/subscriptions pages with active session cookies
+        val wrapperCandidates = listOf(
+            "payments/subscriptions",
+            "payments",
+            "billing",
+            "subscriptions",
+            "global-scrutiny",
+            "global_scrutiny"
+        )
+        val wrapperWebPaths = buildList {
+            wrapperCandidates.forEach { rel ->
+                if (qs.isNotBlank()) add("$rel?$qs")
+                add(rel)
+            }
+        }
+        val wrapperWebResult = raceFirstNonNull(wrapperWebPaths) { rel ->
+            val httpUrl = "$base/$rel".toHttpUrlOrNull() ?: return@raceFirstNonNull null
+            probePaymentCandidate(
+                probeClient = probeClient,
+                httpUrl = httpUrl,
+                base = base,
+                acceptHtmlPage = true,
+                vehicles = vehicles,
+                periodMonths = periodMonths
+            )
+        }
+        if (!wrapperWebResult.isNullOrBlank()) {
+            val finalized = appendPaymentParams(wrapperWebResult, base, vehicles, periodMonths)
             paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
             PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
             return@withContext finalized
@@ -7238,16 +7264,21 @@ class GpswoxApiClient {
                         emptyList()
                     }
                     if (forms.isNotEmpty()) {
-                        for (form in forms.take(2)) {
+                        for (form in forms.take(3)) {
                             val submitted = submitBillingForm(probeClient, form, base, currentUrl.toString())
                             if (!submitted.isNullOrBlank()) {
                                 return@runCatching submitted
                             }
                         }
                     }
-                    // Extract inline external gateway URL from form-submitted responses or when page lacks a selectable form / is single-vehicle 1-month.
+                    // Extract inline external gateway URL or direct checkout link from response HTML
                     if (!allowFormResolution || forms.isEmpty() || (vehicles.size <= 1 && (periodMonths == null || periodMonths <= 1))) {
                         extractExternalGatewayFromHtml(raw, base)?.let { return@runCatching it }
+                    }
+                    if (!currentUrl.encodedPath.contains("/checkout", ignoreCase = true)) {
+                        extractPortalCheckoutLinkFromHtml(raw, currentUrl.toString(), base)?.let { checkoutHref ->
+                            return@runCatching checkoutHref
+                        }
                     }
                     if (acceptHtmlPage) {
                         return@runCatching currentUrl.toString()
@@ -7279,16 +7310,38 @@ class GpswoxApiClient {
                 form.fields.forEach { (k, v) -> add(k, v) }
             }.build()
         }
+        val actionIsCheckout = targetUrl.encodedPath.contains("checkout", ignoreCase = true) ||
+            targetUrl.encodedPath.contains("paystation", ignoreCase = true) ||
+            targetUrl.encodedPath.contains("global", ignoreCase = true)
         return probePaymentCandidate(
             probeClient = probeClient,
             httpUrl = targetUrl,
             base = base,
-            acceptHtmlPage = false,
+            acceptHtmlPage = actionIsCheckout && form.method.equals("GET", ignoreCase = true),
             postBody = postBody,
             allowFormResolution = false,
             refererUrl = refererUrl,
             csrfToken = form.csrfToken
         )
+    }
+
+    private fun extractPortalCheckoutLinkFromHtml(
+        html: String,
+        pageUrl: String,
+        base: String
+    ): String? {
+        val linkPattern = Regex(
+            """(?:href|data-url|action)\s*=\s*["']([^"']*(?:payments/checkout|paystation|global[-_]?track[-_]?security)[^"']*)["']""",
+            RegexOption.IGNORE_CASE
+        )
+        for (match in linkPattern.findAll(html)) {
+            val rawTarget = match.groupValues.getOrNull(1)?.trim().orEmpty()
+            if (rawTarget.isBlank() || rawTarget.startsWith("#") || rawTarget.startsWith("javascript:", true)) continue
+            val resolved = pageUrl.toHttpUrlOrNull()?.resolve(rawTarget)?.toString()
+                ?: normalizePaymentUrl(rawTarget, base)
+            if (!resolved.isNullOrBlank()) return resolved
+        }
+        return null
     }
 
     private fun extractExternalGatewayFromHtml(html: String, base: String): String? {
