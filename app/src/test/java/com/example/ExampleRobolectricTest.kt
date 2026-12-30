@@ -1320,7 +1320,111 @@ class ExampleRobolectricTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `all-vehicles 55-car bulk billing resolves via device_id array, devices+paystation, and web checkout with params preserved`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val payload = "$query&$body"
+                val decoded = java.net.URLDecoder.decode(payload, "UTF-8")
+                val has55DeviceIdArray = decoded.contains("device_id[]=1") && decoded.contains("device_id[]=55")
+                val has55DevicesPaystation = decoded.contains("devices[]=1") &&
+                    decoded.contains("devices[]=55") &&
+                    decoded.contains("gateway=paystation")
+
+                val (status, json) = when {
+                    decoded.contains("user_api_hash=hash_arr") && has55DeviceIdArray ->
+                        200 to """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-BULK-ARR-55"}"""
+                    decoded.contains("user_api_hash=hash_gw") && has55DevicesPaystation ->
+                        200 to """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-BULK-GW-55"}"""
+                    else ->
+                        422 to """{"status":0,"message":"Unsupported bulk params"}"""
+                }
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.createContext("/payments/checkout") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val decoded = java.net.URLDecoder.decode("$query&$body", "UTF-8")
+                val hasAll55 = (decoded.contains("device_ids=1,2,3") && decoded.contains(",54,55")) ||
+                    (decoded.contains("devices[]=1") && decoded.contains("devices[]=55"))
+                if (hasAll55 && decoded.contains("months=12") && decoded.contains("gateway=paystation")) {
+                    exchange.responseHeaders.add("Location", "https://api.paystation.com.bd/checkout/DBILL-WEB-ALL-55")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                } else {
+                    exchange.responseHeaders.add("Location", "$base/objects")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                }
+            }
+            server.createContext("/objects") { exchange ->
+                val html = "<html><body><div id=\"map\"></div></body></html>".toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "text/html")
+                exchange.sendResponseHeaders(200, html.size.toLong())
+                exchange.responseBody.use { it.write(html) }
+            }
+            server.start()
+
+            val fleet55 = (1L..55L).map { id ->
+                com.example.data.FleetVehicle(
+                    id = id,
+                    name = "Car $id",
+                    imei = "IMEI$id",
+                    plateNumber = "P-$id",
+                    status = com.example.data.VehicleMotionStatus.Stopped,
+                    speedKmh = 0,
+                    latitude = 23.8,
+                    longitude = 90.4,
+                    courseDegrees = 0f,
+                    address = "",
+                    stopDuration = "",
+                    ignitionOn = false,
+                    todayMileageKm = 0.0,
+                    totalKm = 0.0,
+                    expirationDate = "2026-01-01",
+                    lastTime = "",
+                    isExpired = true
+                )
+            }
+
+            val apiClient = com.example.data.GpswoxApiClient()
+
+            // 1. Direct API bulk via device_id[]
+            val outArr = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "hash_arr", fleet55, 1)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-BULK-ARR-55", outArr.url)
+            assertTrue(outArr.usedExternalGateway)
+
+            // 2. Direct API bulk via devices[] + gateway=paystation
+            apiClient.clearResolvedPaymentCache()
+            val outGw = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "hash_gw", fleet55, 12)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-BULK-GW-55", outGw.url)
+            assertTrue(outGw.usedExternalGateway)
+
+            // 3. Web checkout preserves all 55 vehicles (>10 vehicles) and resolves directly to PayStation
+            apiClient.clearResolvedPaymentCache()
+            val outWeb = apiClient.resolvePortalWebPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_web",
+                vehicles = fleet55,
+                periodMonths = 12,
+                allowPortalShellFallback = false
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-WEB-ALL-55", outWeb.url)
+            assertTrue(outWeb.usedExternalGateway)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
+
 
 
 

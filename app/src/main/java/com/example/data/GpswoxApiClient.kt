@@ -122,6 +122,10 @@ class GpswoxApiClient {
     private val resolvedPayBillStrategyByHost = ConcurrentHashMap<String, ApiPayAttempt>()
     private val discoveredPlanIdsByHost = ConcurrentHashMap<String, String>()
     private val prewarmedHosts = ConcurrentHashMap<String, Long>()
+    private val fastBillingDispatcher = Dispatcher().apply {
+        maxRequests = 64
+        maxRequestsPerHost = 24
+    }
 
     private data class ApiPayAttempt(
         val mode: BillingFormParser.ApiPayParamMode,
@@ -226,6 +230,24 @@ class GpswoxApiClient {
         resolvedPayBillStrategyByHost.clear()
         discoveredPlanIdsByHost.clear()
         prewarmedHosts.clear()
+    }
+
+    fun hasCachedPayBillStrategy(
+        gatewayUrl: String,
+        vehicleCount: Int,
+        periodMonths: Int?
+    ): Boolean {
+        val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
+        val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: return false
+        val isYearly = (periodMonths ?: 1) >= 12
+        val key = "$baseHost|${if (vehicleCount > 1) "multi" else "single"}|${if (isYearly) "1y" else "1m"}"
+        return resolvedPayBillStrategyByHost.containsKey(key)
+    }
+
+    fun hasFreshVerifiedWebSession(gatewayUrl: String): Boolean {
+        val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
+        val last = verifiedWebSessionHosts[base] ?: return false
+        return System.currentTimeMillis() - last < 900_000L
     }
 
     suspend fun prewarmGatewayConnection(gatewayUrl: String) = withContext(Dispatchers.IO) {
@@ -6115,12 +6137,12 @@ class GpswoxApiClient {
         return null
     }
 
-    private fun hasAuthenticatedWebSession(
+    private suspend fun hasAuthenticatedWebSession(
         probeClient: OkHttpClient,
         base: String
     ): Boolean {
-        val checkPaths = listOf("payments/subscriptions", "payments/checkout", "objects")
-        for (path in checkPaths) {
+        val checkPaths = listOf("objects", "payments/subscriptions", "payments/checkout")
+        val hit = raceFirstNonNull(checkPaths) { path ->
             val ok = runCatching {
                 val req = Request.Builder()
                     .url("$base/$path")
@@ -6148,9 +6170,9 @@ class GpswoxApiClient {
                     }
                 }
             }.getOrDefault(false)
-            if (ok) return true
+            if (ok) path else null
         }
-        return false
+        return hit != null
     }
 
     suspend fun ensureWebSession(
@@ -6163,30 +6185,49 @@ class GpswoxApiClient {
             return@withContext true
         }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
+        val existingCookies = getSessionCookieHeaders(base)
+        val hasSessionCookie = existingCookies.any { it.contains("laravel_session", ignoreCase = true) }
+        val lastVerifiedAt = verifiedWebSessionHosts[base] ?: 0L
+        if (hasSessionCookie && (System.currentTimeMillis() - lastVerifiedAt < 900_000L)) {
+            return@withContext true
+        }
+        coalesceInFlight("ensureWebSession|$base|${identifier.trim()}") {
+            Result.success(ensureWebSessionInternal(base, identifier, password, apiHash))
+        }.getOrDefault(false)
+    }
+
+    private suspend fun ensureWebSessionInternal(
+        base: String,
+        identifier: String,
+        password: String,
+        apiHash: String
+    ): Boolean {
         val now = System.currentTimeMillis()
         val existingCookies = getSessionCookieHeaders(base)
         val hasSessionCookie = existingCookies.any { it.contains("laravel_session", ignoreCase = true) }
         val lastVerifiedAt = verifiedWebSessionHosts[base] ?: 0L
 
         val noRedirectClient = client.newBuilder()
+            .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(6, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(5, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
 
         if (hasSessionCookie && (now - lastVerifiedAt < 900_000L)) {
-            return@withContext true
+            return true
         }
         if (hasSessionCookie && hasAuthenticatedWebSession(noRedirectClient, base)) {
             verifiedWebSessionHosts[base] = System.currentTimeMillis()
-            return@withContext true
+            return true
         }
 
         val sessionClient = client.newBuilder()
+            .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(4, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
             .readTimeout(6, TimeUnit.SECONDS)
             .followRedirects(true)
             .followSslRedirects(true)
@@ -6206,12 +6247,12 @@ class GpswoxApiClient {
             }
             if (hasAuthenticatedWebSession(noRedirectClient, base)) {
                 verifiedWebSessionHosts[base] = System.currentTimeMillis()
-                return@withContext true
+                return true
             }
         }
 
         val cleanId = identifier.trim()
-        if (cleanId.isBlank() || password.isBlank()) return@withContext false
+        if (cleanId.isBlank() || password.isBlank()) return false
 
         // Standard GPSWOX / Laravel CSRF web login: inspect actual form action & input names (e.g., /authentication/store + name="login")
         val loginPages = listOf("$base/login", "$base/authentication/create", base)
@@ -6228,7 +6269,7 @@ class GpswoxApiClient {
             ) {
                 if (hasAuthenticatedWebSession(noRedirectClient, base)) {
                     verifiedWebSessionHosts[base] = System.currentTimeMillis()
-                    return@withContext true
+                    return true
                 }
                 continue
             }
@@ -6339,12 +6380,12 @@ class GpswoxApiClient {
 
                 if (postSucceeded || hasAuthenticatedWebSession(noRedirectClient, base)) {
                     verifiedWebSessionHosts[base] = System.currentTimeMillis()
-                    return@withContext true
+                    return true
                 }
                 if (!discoveredUserField.isNullOrBlank()) break
             }
         }
-        false
+        return false
     }
 
     suspend fun changePassword(
@@ -6744,6 +6785,7 @@ class GpswoxApiClient {
         if (isNonBillingPortalUrl(candidateUrl, base)) return null
         if (isExternalGatewayUrl(candidateUrl, base)) return candidateUrl
         val httpUrl = candidateUrl.toHttpUrlOrNull() ?: return null
+        val blockedPathRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val followed = probePaymentCandidate(
             probeClient = probeClient,
             httpUrl = httpUrl,
@@ -6752,27 +6794,13 @@ class GpswoxApiClient {
             vehicles = vehicles,
             periodMonths = periodMonths,
             formResolutionDepth = 2,
-            cancellationJob = cancellationJob
+            cancellationJob = cancellationJob,
+            outBlockedPath = blockedPathRef
         )
         if (!followed.isNullOrBlank() && !isNonBillingPortalUrl(followed, base)) {
             return followed
         }
-        // Check why a direct probe didn't resolve: if it actively redirected to /objects or /admin, reject it immediately.
-        val blockedToPortalShell = runCatching {
-            val req = Request.Builder().url(httpUrl).get().header("Accept", "text/html,application/json").build()
-            executeCallWithCancellation(probeClient, req, cancellationJob) { resp ->
-                if (resp.code in 300..399) {
-                    val loc = resp.header("Location").orEmpty()
-                    val resolvedLoc = httpUrl.resolve(loc)?.toString()
-                        ?: if (loc.startsWith("/")) "$base$loc" else loc
-                    val path = resolvedLoc.toHttpUrlOrNull()?.encodedPath?.lowercase(Locale.US)?.trimEnd('/').orEmpty()
-                    path == "/objects" || path.startsWith("/objects/") || path == "/admin"
-                } else {
-                    false
-                }
-            }
-        }.getOrDefault(false)
-        return if (blockedToPortalShell) null else candidateUrl
+        return if (blockedPathRef.get() != null) null else candidateUrl
     }
 
     private fun callSingleApiPaymentEndpoint(
@@ -6964,13 +6992,14 @@ class GpswoxApiClient {
         vehicles: List<FleetVehicle>,
         periodMonths: Int? = null
     ): DirectPaymentGatewayOutcome = withContext(Dispatchers.IO) {
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
-        val primaryVehicle = vehicles.firstOrNull()
-        val idsCsv = vehicles.joinToString(",") { it.id.toString() }
+        val primaryVehicle = cleanVehicles.firstOrNull()
+        val idsCsv = cleanVehicles.joinToString(",") { it.id.toString() }
         val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
 
         // Only short-circuit immediately if the device already carries an external payment gateway URL.
-        if (vehicles.size == 1 && (periodMonths == null || periodMonths <= 1)) {
+        if (cleanVehicles.size == 1 && (periodMonths == null || periodMonths <= 1)) {
             normalizePaymentUrl(primaryVehicle?.paymentUrl, base)?.let { direct ->
                 if (isExternalGatewayUrl(direct, base)) {
                     return@withContext DirectPaymentGatewayOutcome(url = direct, usedExternalGateway = true)
@@ -6999,12 +7028,14 @@ class GpswoxApiClient {
             return@withContext DirectPaymentGatewayOutcome()
         }
 
-        // Dedicated API client with tight connectTimeout (4s) + generous readTimeout (20s) for server->PayStation token creation
+        // Fast dedicated API client: tight timeouts + shared high-concurrency dispatcher (24 req/host)
         val apiPayClient = client.newBuilder()
+            .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(20, TimeUnit.SECONDS)
-            .writeTimeout(8, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(8, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(10, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -7052,7 +7083,7 @@ class GpswoxApiClient {
         ): SingleApiCallResult {
             val params = BillingFormParser.buildCleanApiPaymentParams(
                 apiHash = apiHash,
-                vehicles = vehicles,
+                vehicles = cleanVehicles,
                 periodMonths = periodMonths,
                 mode = attempt.mode,
                 includePostArrayAliases = attempt.isPost,
@@ -7061,9 +7092,11 @@ class GpswoxApiClient {
             val jsonPayload = if (attempt.useJsonBody) {
                 BillingFormParser.buildCleanApiPaymentJson(
                     apiHash = apiHash,
-                    vehicles = vehicles,
+                    vehicles = cleanVehicles,
                     periodMonths = periodMonths,
-                    gateway = if (attempt.mode == BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION) "paystation" else null
+                    gateway = if (attempt.mode == BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION ||
+                        attempt.mode == BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION
+                    ) "paystation" else null
                 )
             } else null
 
@@ -7073,7 +7106,7 @@ class GpswoxApiClient {
                 path = "api/pay_bill",
                 params = params,
                 isPost = attempt.isPost,
-                vehicles = vehicles,
+                vehicles = cleanVehicles,
                 periodMonths = periodMonths,
                 jsonBody = jsonPayload,
                 cancellationJob = cancellationJob
@@ -7125,9 +7158,9 @@ class GpswoxApiClient {
             }
         }
 
-        // Phase 1: Query `api/pay_bill` using cached winning strategy first (1 RTT), then concurrent non-duplicating batches
+        // Phase 1: Query `api/pay_bill` using cached winning strategy first (1 RTT), then max 2 concurrent rounds
         if (!isUnsupportedApiPath(baseHost, "api/pay_bill")) {
-            val strategyKey = "$baseHost|${if (vehicles.size > 1) "multi" else "single"}|${if (isYearly) "1y" else "1m"}"
+            val strategyKey = "$baseHost|${if (cleanVehicles.size > 1) "multi" else "single"}|${if (isYearly) "1y" else "1m"}"
             val cachedStrategy = resolvedPayBillStrategyByHost[strategyKey]
             if (cachedStrategy != null) {
                 val res = runPayAttempt(cachedStrategy, coroutineContext[kotlinx.coroutines.Job])
@@ -7145,95 +7178,76 @@ class GpswoxApiClient {
                 resolvedPayBillStrategyByHost.remove(strategyKey, cachedStrategy)
             }
 
-            val batches: List<List<ApiPayAttempt>> = if (vehicles.size <= 1) {
-                buildList {
+            val batches: List<List<ApiPayAttempt>> = if (cleanVehicles.size <= 1) {
+                listOf(
                     // Round 1: standard MINIMAL_MONTHS GET/POST concurrent race (avoids duplicate invoice on LEGACY)
-                    add(
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true)
+                    ),
+                    // Round 2: ALL remaining single-vehicle encodings concurrently in 1 RTT
+                    if (!isYearly) {
                         listOf(
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true)
-                        )
-                    )
-                    // Round 2: alternate parameter/period/gateway/full-compat formats concurrently for both 1m and 1y
-                    add(
-                        if (!isYearly) {
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.LEGACY_MINIMAL, isPost = true)
-                            )
-                        } else {
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true)
-                            )
-                        }
-                    )
-                    // Round 3: GET + no-IMEI / text fallbacks concurrently
-                    add(
-                        if (!isYearly) {
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_DEVICE_ID_ONLY, isPost = true)
-                            )
-                        } else {
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_DEVICE_ID_ONLY, isPost = true)
-                            )
-                        }
-                    )
-                    // Round 4: remaining GET/JSON fallbacks
-                    add(
-                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_DEVICE_ID_ONLY, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.LEGACY_MINIMAL, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.LEGACY_MINIMAL, isPost = false),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true)
                         )
-                    )
-                }
-            } else {
-                buildList {
-                    // Round 1: mutually-disjoint multi-device encodings concurrently -> resolves in 1 RTT
-                    add(
+                    } else {
                         listOf(
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_DEVICES, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = true)
-                        )
-                    )
-                    // Round 2: JSON / FULL_COMPAT / PayStation gateway / TEXT_PERIOD fallback concurrently
-                    add(
-                        listOf(
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true)
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_DEVICE_ID_ONLY, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true)
                         )
-                    )
-                    // Round 3: DURATION_VALUE_TYPE / comma CSV + small multi-vehicle GET fallbacks
-                    add(
-                        buildList {
-                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true))
-                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICE_COMMA, isPost = true))
-                            if (vehicles.size <= 12) {
+                    }
+                )
+            } else {
+                listOf(
+                    // Round 1: mutually-disjoint multi-device encodings concurrently -> resolves in 1 RTT
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_DEVICES, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = true)
+                    ),
+                    // Round 2: ALL remaining multi-vehicle & all-vehicles formats concurrently in 1 RTT
+                    buildList {
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true, useJsonBody = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION, isPost = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICE_COMMA, isPost = true))
+                        if (idsCsv.length <= 2500) {
+                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = false))
+                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false))
+                            if (cleanVehicles.size <= 30) {
                                 add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false))
-                                add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = false))
                                 add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false))
                             }
                         }
-                    )
-                }
+                    }
+                )
             }
 
             for (rawBatch in batches) {
@@ -7305,13 +7319,17 @@ class GpswoxApiClient {
         ).filterNot { isUnsupportedApiPath(baseHost, it) }
 
         val candidates = fallbackApiEndpoints.flatMap { p -> listOf(p to false, p to true) }
-        for (chunk in candidates.chunked(6)) {
+        for (chunk in candidates.chunked(12)) {
             val hit = raceFirstNonNull(chunk) { (path, isPost) ->
                 val params = BillingFormParser.buildCleanApiPaymentParams(
                     apiHash = apiHash,
-                    vehicles = vehicles,
+                    vehicles = cleanVehicles,
                     periodMonths = periodMonths,
-                    mode = BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC
+                    mode = if (cleanVehicles.size > 1) {
+                        BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS
+                    } else {
+                        BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC
+                    }
                 )
                 val res = callSingleApiPaymentEndpoint(
                     apiClient = apiPayClient,
@@ -7319,7 +7337,7 @@ class GpswoxApiClient {
                     path = path,
                     params = params,
                     isPost = isPost,
-                    vehicles = vehicles,
+                    vehicles = cleanVehicles,
                     periodMonths = periodMonths,
                     cancellationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
                 )
@@ -7350,24 +7368,27 @@ class GpswoxApiClient {
         priorServerError: String? = null,
         allowPortalShellFallback: Boolean = false
     ): DirectPaymentGatewayOutcome = withContext(Dispatchers.IO) {
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
-        val idsCsv = vehicles.joinToString(",") { it.id.toString() }
+        val idsCsv = cleanVehicles.joinToString(",") { it.id.toString() }
         val cacheKey = "$base|${if (idsCsv.isBlank()) "all" else idsCsv}|${periodMonths ?: 0}"
 
         val probeClient = client.newBuilder()
+            .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(5, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .writeTimeout(5, TimeUnit.SECONDS)
+            .callTimeout(9, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
 
-        // Batch 2A: probe subscription/plan entry routes, ONLY accepting real gateway links or real billing forms (never blind shell HTML)
-        val qs = BillingFormParser.buildPaymentParams(
+        // Build compact query string (supports up to 400+ vehicles without omitting device IDs on >10 vehicles!)
+        val compactQs = BillingFormParser.buildCompactWebPaymentParams(
             apiHash = apiHash,
-            vehicles = vehicles,
-            periodMonths = periodMonths,
-            includePostArrayAliases = false
+            vehicles = cleanVehicles,
+            periodMonths = periodMonths
         ).joinToString("&") { (k, v) -> "${android.net.Uri.encode(k)}=${android.net.Uri.encode(v)}" }
 
         val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
@@ -7379,8 +7400,8 @@ class GpswoxApiClient {
         ).filterNot { isUnsupportedApiPath(baseHost, it) }
         val subscriptionPaths = buildList {
             subscriptionCandidates.forEach { rel ->
-                if (qs.isNotBlank() && vehicles.size <= 10) {
-                    add("$rel?$qs")
+                if (compactQs.isNotBlank() && compactQs.length <= 3500) {
+                    add("$rel?$compactQs")
                 } else {
                     add(rel)
                 }
@@ -7393,13 +7414,13 @@ class GpswoxApiClient {
                 httpUrl = httpUrl,
                 base = base,
                 acceptHtmlPage = false,
-                vehicles = vehicles,
+                vehicles = cleanVehicles,
                 periodMonths = periodMonths,
                 cancellationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             )
         }
         if (!subscriptionResult.isNullOrBlank()) {
-            val finalized = appendPaymentParams(subscriptionResult, base, vehicles, periodMonths)
+            val finalized = appendPaymentParams(subscriptionResult, base, cleanVehicles, periodMonths)
             paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
             PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
             return@withContext DirectPaymentGatewayOutcome(
@@ -7408,7 +7429,7 @@ class GpswoxApiClient {
             )
         }
 
-        // Batch 2B: probe direct checkout/gateway routes (must resolve an external gateway, form, or billing target)
+        // Batch 2B: probe direct checkout/gateway routes (GET with compact params + POST for multi-vehicle!)
         val directCandidates = listOf(
             "paystation",
             "payments/checkout?gateway=paystation",
@@ -7426,30 +7447,53 @@ class GpswoxApiClient {
             "checkout",
             "pay"
         ).filterNot { isUnsupportedApiPath(baseHost, it.substringBefore('?')) }
-        val directWebPaths = buildList {
+
+        data class WebProbeCandidate(
+            val relPath: String,
+            val postBody: okhttp3.RequestBody? = null
+        )
+
+        val directWebProbes = buildList {
+            if (cleanVehicles.size > 1) {
+                val formBody = FormBody.Builder().apply {
+                    if (apiHash.isNotBlank()) add("user_api_hash", apiHash)
+                    cleanVehicles.forEach { add("devices[]", it.id.toString()) }
+                    if (periodMonths != null && periodMonths > 0) {
+                        add("months", periodMonths.toString())
+                        add("period", periodMonths.toString())
+                        add("duration", if (periodMonths >= 12) "year" else "month")
+                    }
+                    add("gateway", "paystation")
+                }.build()
+                listOf("payments/checkout?gateway=paystation", "payments/checkout", "payments/subscriptions")
+                    .filterNot { isUnsupportedApiPath(baseHost, it.substringBefore('?')) }
+                    .forEach { rel -> add(WebProbeCandidate(rel, postBody = formBody)) }
+            }
             directCandidates.forEach { rel ->
-                if (qs.isNotBlank() && vehicles.size <= 10) {
+                val fullRel = if (compactQs.isNotBlank() && compactQs.length <= 3500) {
                     val sep = if (rel.contains('?')) "&" else "?"
-                    add("$rel$sep$qs")
+                    "$rel$sep$compactQs"
                 } else {
-                    add(rel)
+                    rel
                 }
+                add(WebProbeCandidate(fullRel, postBody = null))
             }
         }
-        val directWebResult = raceFirstNonNull(directWebPaths) { rel ->
-            val httpUrl = "$base/$rel".toHttpUrlOrNull() ?: return@raceFirstNonNull null
+        val directWebResult = raceFirstNonNull(directWebProbes) { probe ->
+            val httpUrl = "$base/${probe.relPath}".toHttpUrlOrNull() ?: return@raceFirstNonNull null
             probePaymentCandidate(
                 probeClient = probeClient,
                 httpUrl = httpUrl,
                 base = base,
                 acceptHtmlPage = false,
-                vehicles = vehicles,
+                postBody = probe.postBody,
+                vehicles = cleanVehicles,
                 periodMonths = periodMonths,
                 cancellationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             )
         }
         if (!directWebResult.isNullOrBlank()) {
-            val finalized = appendPaymentParams(directWebResult, base, vehicles, periodMonths)
+            val finalized = appendPaymentParams(directWebResult, base, cleanVehicles, periodMonths)
             paymentUrlCache[cacheKey] = System.currentTimeMillis() to finalized
             PerformanceUtils.enforceMapCapacity(paymentUrlCache, 60)
             return@withContext DirectPaymentGatewayOutcome(
@@ -7536,9 +7580,11 @@ class GpswoxApiClient {
             return@withContext SameHostCheckoutResolution.BlockedPortalShell(path)
         }
         val probeClient = client.newBuilder()
+            .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(7, TimeUnit.SECONDS)
+            .callTimeout(9, TimeUnit.SECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -7547,6 +7593,7 @@ class GpswoxApiClient {
             ?: return@withContext SameHostCheckoutResolution.ResolvedUrl(candidateUrl, isExternalGateway = false)
 
         // Follow redirects/forms using authenticated web session cookies to reach PayStation directly or catch /objects trap
+        val blockedPathRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val resolved = probePaymentCandidate(
             probeClient = probeClient,
             httpUrl = httpUrl,
@@ -7554,33 +7601,16 @@ class GpswoxApiClient {
             acceptHtmlPage = true,
             vehicles = vehicles,
             periodMonths = periodMonths,
-            formResolutionDepth = 2
+            formResolutionDepth = 2,
+            outBlockedPath = blockedPathRef
         )
         if (!resolved.isNullOrBlank() && !isNonBillingPortalUrl(resolved, base)) {
             val isExt = isExternalGatewayUrl(resolved, base)
             return@withContext SameHostCheckoutResolution.ResolvedUrl(resolved, isExternalGateway = isExt)
         }
 
-        // Check single hop to detect if server explicitly redirected this URL to /objects or /admin
-        val blockedPath = runCatching {
-            val req = Request.Builder().url(httpUrl).get().header("Accept", "text/html,application/json").build()
-            probeClient.newCall(req).execute().use { resp ->
-                if (resp.code in 300..399) {
-                    val loc = resp.header("Location").orEmpty()
-                    val target = httpUrl.resolve(loc)?.toString() ?: normalizePaymentUrl(loc, base).orEmpty()
-                    val path = target.toHttpUrlOrNull()?.encodedPath?.lowercase(Locale.US)?.trimEnd('/').orEmpty()
-                    if (path == "/objects" || path.startsWith("/objects/") || path == "/admin") path else null
-                } else {
-                    null
-                }
-            }
-        }.getOrNull()
-
-        if (!blockedPath.isNullOrBlank()) {
-            SameHostCheckoutResolution.BlockedPortalShell(blockedPath)
-        } else {
-            SameHostCheckoutResolution.BlockedPortalShell("/objects")
-        }
+        val blockedPath = blockedPathRef.get()
+        SameHostCheckoutResolution.BlockedPortalShell(blockedPath ?: "/objects")
     }
 
     suspend fun resolveDirectPaymentGatewayUrl(
@@ -7696,12 +7726,14 @@ class GpswoxApiClient {
                 builder.addQueryParameter("device_ids", idsCsv)
                 modified = true
             }
-            val existingDevicesArr = parsed.queryParameterValues("devices[]")
-            val targetIds = vehicles.map { it.id.toString() }
-            if (existingDevicesArr != targetIds) {
-                builder.removeAllQueryParameters("devices[]")
-                targetIds.forEach { builder.addQueryParameter("devices[]", it) }
-                modified = true
+            if (vehicles.size <= 60) {
+                val existingDevicesArr = parsed.queryParameterValues("devices[]")
+                val targetIds = vehicles.map { it.id.toString() }
+                if (existingDevicesArr != targetIds) {
+                    builder.removeAllQueryParameters("devices[]")
+                    targetIds.forEach { builder.addQueryParameter("devices[]", it) }
+                    modified = true
+                }
             }
         } else if (vehicles.size == 1) {
             val singleId = vehicles.first().id.toString()
@@ -7749,9 +7781,11 @@ class GpswoxApiClient {
         }
         val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
         val rateClient = client.newBuilder()
+            .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(4, TimeUnit.SECONDS)
-            .readTimeout(5, TimeUnit.SECONDS)
+            .connectTimeout(3, TimeUnit.SECONDS)
+            .readTimeout(4, TimeUnit.SECONDS)
+            .callTimeout(6, TimeUnit.SECONDS)
             .build()
         val apiPaths = listOf(
             "api/get_user_data",
@@ -7765,14 +7799,15 @@ class GpswoxApiClient {
             "api/paystation",
             "api/user_data"
         ).filterNot { isUnsupportedApiPath(baseHost, it) }
-        val collected = mutableMapOf<Long, Double>()
-        var accountDefaultRate: Double? = null
+        val collected = java.util.concurrent.ConcurrentHashMap<Long, Double>()
+        val accountDefaultRef = java.util.concurrent.atomic.AtomicReference<Double?>(null)
         val isWebCookie = isWebCookieSessionHash(apiHash)
-        for (path in apiPaths) {
+
+        fun tryRateEndpoint(path: String): Boolean {
             val httpUrl = "$base/$path".toHttpUrlOrNull()?.newBuilder()
                 ?.addQueryParameter("lang", "en")
                 ?.apply { if (!isWebCookie) addQueryParameter("user_api_hash", apiHash) }
-                ?.build() ?: continue
+                ?.build() ?: return false
             runCatching {
                 val request = Request.Builder()
                     .url(httpUrl)
@@ -7787,14 +7822,26 @@ class GpswoxApiClient {
                     if (!response.isSuccessful) return@use
                     val body = response.body?.string().orEmpty()
                     if (!body.trimStart().startsWith("{") && !body.trimStart().startsWith("[")) return@use
-                    val parsedDefault = extractRatesFromJsonBody(body, collected, vehicles, baseHost)
-                    if (parsedDefault != null && accountDefaultRate == null) {
-                        accountDefaultRate = parsedDefault
-                    }
+                    val localMap = mutableMapOf<Long, Double>()
+                    val parsedDefault = extractRatesFromJsonBody(body, localMap, vehicles, baseHost)
+                    if (localMap.isNotEmpty()) collected.putAll(localMap)
+                    if (parsedDefault != null) accountDefaultRef.compareAndSet(null, parsedDefault)
                 }
             }
-            if (collected.isNotEmpty() || accountDefaultRate != null) break
+            return collected.isNotEmpty() || accountDefaultRef.get() != null
         }
+
+        val firstPath = apiPaths.firstOrNull()
+        val restPaths = if (apiPaths.size > 1) apiPaths.drop(1) else emptyList()
+        if (firstPath != null) {
+            tryRateEndpoint(firstPath)
+        }
+        if (collected.isEmpty() && accountDefaultRef.get() == null && restPaths.isNotEmpty()) {
+            raceFirstNonNull(restPaths) { path ->
+                if (tryRateEndpoint(path)) path else null
+            }
+        }
+        var accountDefaultRate: Double? = accountDefaultRef.get()
 
         // Fallback to web billing/subscription pages if API endpoints returned no rates
         if (collected.isEmpty() && accountDefaultRate == null) {
@@ -8114,7 +8161,8 @@ class GpswoxApiClient {
         formResolutionDepth: Int = 2,
         refererUrl: String? = null,
         csrfToken: String? = null,
-        cancellationJob: kotlinx.coroutines.Job? = null
+        cancellationJob: kotlinx.coroutines.Job? = null,
+        outBlockedPath: java.util.concurrent.atomic.AtomicReference<String?>? = null
     ): String? = runCatching {
         val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
         var currentUrl = httpUrl
@@ -8145,8 +8193,15 @@ class GpswoxApiClient {
                 }
                 if (response.code in 300..399) {
                     val location = response.header("Location")
-                    val normalized = normalizePaymentUrl(location, base) ?: return@runCatching null
-                    if (isNonBillingPortalUrl(normalized, base)) {
+                    val normalized = normalizePaymentUrl(location, base)
+                    if (normalized == null || isNonBillingPortalUrl(normalized, base)) {
+                        val locStr = location.orEmpty()
+                        val resolvedLoc = currentUrl.resolve(locStr)?.toString()
+                            ?: if (locStr.startsWith("/")) "$base$locStr" else locStr
+                        val locPath = resolvedLoc.toHttpUrlOrNull()?.encodedPath?.lowercase(Locale.US)?.trimEnd('/').orEmpty()
+                        if (locPath == "/objects" || locPath.startsWith("/objects/") || locPath == "/admin") {
+                            outBlockedPath?.compareAndSet(null, locPath)
+                        }
                         return@runCatching null
                     }
                     val nextHttpUrl = normalized.toHttpUrlOrNull() ?: return@runCatching normalized

@@ -88,11 +88,41 @@ internal object BillingFormParser {
         DURATION_VALUE_TYPE,
         FULL_COMPAT,
         GATEWAY_PAYSTATION,
+        MULTI_DEVICES_PAYSTATION,
+        MULTI_SINGULAR_DEVICE_ID_ARRAY,
         CLEAN_DEVICE_ID_ONLY,
         MULTI_ARRAY_DEVICES,
         MULTI_CSV_DEVICE_IDS,
         MULTI_DEVICE_COMMA,
         LEGACY_MINIMAL
+    }
+
+    internal fun buildCompactWebPaymentParams(
+        apiHash: String,
+        vehicles: List<FleetVehicle>,
+        periodMonths: Int?
+    ): List<Pair<String, String>> {
+        val params = mutableListOf<Pair<String, String>>()
+        if (apiHash.isNotBlank()) {
+            params += "user_api_hash" to apiHash
+        }
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
+        val primary = cleanVehicles.firstOrNull()
+        if (cleanVehicles.size == 1 && primary != null) {
+            params += "device_id" to primary.id.toString()
+            if (primary.imei.isNotBlank()) {
+                params += "imei" to primary.imei
+            }
+        } else if (cleanVehicles.size > 1) {
+            params += "device_ids" to cleanVehicles.joinToString(",") { it.id.toString() }
+        }
+        if (periodMonths != null && periodMonths > 0) {
+            params += "months" to periodMonths.toString()
+            params += "period" to periodMonths.toString()
+            params += "duration_months" to periodMonths.toString()
+            params += "billing_cycle" to if (periodMonths >= 12) "yearly" else "monthly"
+        }
+        return params
     }
 
     internal fun buildCleanApiPaymentParams(
@@ -103,10 +133,11 @@ internal object BillingFormParser {
         includePostArrayAliases: Boolean = false,
         serverPlanId: String? = null
     ): List<Pair<String, String>> {
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         if (mode == ApiPayParamMode.FULL_COMPAT) {
             return buildPaymentParams(
                 apiHash = apiHash,
-                vehicles = vehicles,
+                vehicles = cleanVehicles,
                 periodMonths = periodMonths,
                 includePostArrayAliases = includePostArrayAliases
             )
@@ -115,26 +146,30 @@ internal object BillingFormParser {
         if (apiHash.isNotBlank()) {
             params += "user_api_hash" to apiHash
         }
-        val primary = vehicles.firstOrNull()
-        val idsCsv = vehicles.joinToString(",") { it.id.toString() }
+        val primary = cleanVehicles.firstOrNull()
+        val idsCsv = cleanVehicles.joinToString(",") { it.id.toString() }
         when {
-            vehicles.size == 1 && primary != null -> {
+            cleanVehicles.size == 1 && primary != null -> {
                 params += "device_id" to primary.id.toString()
                 if (mode != ApiPayParamMode.CLEAN_DEVICE_ID_ONLY && primary.imei.isNotBlank()) {
                     params += "imei" to primary.imei
                 }
             }
-            vehicles.size > 1 -> {
+            cleanVehicles.size > 1 -> {
                 when (mode) {
                     ApiPayParamMode.MINIMAL_MONTHS,
                     ApiPayParamMode.CLEAN_NUMERIC,
                     ApiPayParamMode.DURATION_VALUE_TYPE -> {
                         // Pure PHP array `device_ids[]` (never mix with scalar `device_ids`)
-                        vehicles.forEach { v -> params += "device_ids[]" to v.id.toString() }
+                        cleanVehicles.forEach { v -> params += "device_ids[]" to v.id.toString() }
                     }
-                    ApiPayParamMode.MULTI_ARRAY_DEVICES -> {
+                    ApiPayParamMode.MULTI_ARRAY_DEVICES,
+                    ApiPayParamMode.MULTI_DEVICES_PAYSTATION -> {
                         // Pure GPSWOX `devices[]` array
-                        vehicles.forEach { v -> params += "devices[]" to v.id.toString() }
+                        cleanVehicles.forEach { v -> params += "devices[]" to v.id.toString() }
+                    }
+                    ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY -> {
+                        cleanVehicles.forEach { v -> params += "device_id[]" to v.id.toString() }
                     }
                     ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
                     ApiPayParamMode.TEXT_PERIOD,
@@ -166,6 +201,7 @@ internal object BillingFormParser {
                 ApiPayParamMode.CLEAN_NUMERIC,
                 ApiPayParamMode.CLEAN_DEVICE_ID_ONLY,
                 ApiPayParamMode.MULTI_ARRAY_DEVICES,
+                ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY,
                 ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
                 ApiPayParamMode.MULTI_DEVICE_COMMA -> {
                     params += "months" to periodMonths.toString()
@@ -177,7 +213,8 @@ internal object BillingFormParser {
                         params += "is_yearly" to "1"
                     }
                 }
-                ApiPayParamMode.GATEWAY_PAYSTATION -> {
+                ApiPayParamMode.GATEWAY_PAYSTATION,
+                ApiPayParamMode.MULTI_DEVICES_PAYSTATION -> {
                     params += "months" to periodMonths.toString()
                     params += "period" to periodMonths.toString()
                     params += "duration" to periodMonths.toString()
@@ -407,7 +444,7 @@ internal object BillingFormParser {
                 }.toList()
 
                 if (looksLikeDeviceFieldName(lowerName) && vehicles.isNotEmpty()) {
-                    if (name.endsWith("[]") || vehicles.size == 1) {
+                    if (name.endsWith("[]") || vehicles.size == 1 || sAttrs.contains("multiple", ignoreCase = true)) {
                         vehicles.forEach { v -> fields += name to v.id.toString() }
                         matchedDeviceField = true
                     }
@@ -502,10 +539,10 @@ internal object BillingFormParser {
                     if (vehicles.size == 1) {
                         fields += "device_id" to vehicles.first().id.toString()
                     } else {
+                        // Send devices[] + scalar device_ids (never mix device_ids with device_ids[] in PHP)
                         fields += "device_ids" to vehicles.joinToString(",") { it.id.toString() }
                         vehicles.forEach { v ->
                             fields += "devices[]" to v.id.toString()
-                            fields += "device_ids[]" to v.id.toString()
                         }
                     }
                 }

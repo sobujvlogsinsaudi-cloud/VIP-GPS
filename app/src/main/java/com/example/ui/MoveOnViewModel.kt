@@ -3507,6 +3507,20 @@ class MoveOnViewModel(
             launch {
                 runCatching { apiClient.prewarmGatewayConnection(base) }
             }
+            launch {
+                runCatching {
+                    val liveCookie = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull()
+                    if (!liveCookie.isNullOrBlank()) {
+                        apiClient.adoptRawCookieHeader(base, liveCookie)
+                    }
+                    apiClient.ensureWebSession(
+                        gatewayUrl = base,
+                        identifier = prefs.savedEmail,
+                        password = resolvedPassword,
+                        apiHash = session.apiHash
+                    )
+                }
+            }
             var result = runCatching {
                 apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
             }.getOrNull()
@@ -3574,6 +3588,7 @@ class MoveOnViewModel(
     }
 
     fun openBillingForVehicles(vehicles: List<FleetVehicle>, periodMonths: Int? = null) {
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         val prefs = preferences.value
         val base = prefs.gatewayUrl.ifBlank { PRIMARY_PORTAL_URL }
         val isBangla = prefs.appLanguage.contains("বাংলা")
@@ -3595,12 +3610,12 @@ class MoveOnViewModel(
             else -> if (isBangla) " • $periodMonths মাস" else " • ${periodMonths}m"
         }
         val baseLabel = when {
-            vehicles.size > 1 -> if (isBangla) {
-                "${vehicles.size} টি গাড়ির পেমেন্ট"
+            cleanVehicles.size > 1 -> if (isBangla) {
+                "${cleanVehicles.size} টি গাড়ির পেমেন্ট"
             } else {
-                "Payment (${vehicles.size} vehicles)"
+                "Payment (${cleanVehicles.size} vehicles)"
             }
-            vehicles.size == 1 -> vehicles.first().name
+            cleanVehicles.size == 1 -> cleanVehicles.first().name
             else -> if (isBangla) "পেমেন্ট গেটওয়ে" else "Secure Payment"
         }
         val label = "$baseLabel$periodSuffix"
@@ -3621,11 +3636,29 @@ class MoveOnViewModel(
                 }
             }
 
+            // Prepare web session in parallel right away so fallback or same-host verification adds 0ms wait
+            val webSessionJob = async(Dispatchers.IO) {
+                val liveWebViewCookie = runCatching {
+                    CookieManager.getInstance().getCookie(base)
+                }.getOrNull()
+                if (!liveWebViewCookie.isNullOrBlank()) {
+                    apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
+                }
+                runCatching {
+                    apiClient.ensureWebSession(
+                        gatewayUrl = base,
+                        identifier = prefs.savedEmail,
+                        password = resolvedPassword,
+                        apiHash = apiHash
+                    )
+                }.getOrDefault(false)
+            }
+
             val apiOutcome = runCatching {
                 apiClient.resolveDirectApiPaymentGatewayOutcome(
                     gatewayUrl = base,
                     apiHash = apiHash,
-                    vehicles = vehicles,
+                    vehicles = cleanVehicles,
                     periodMonths = periodMonths
                 )
             }.getOrElse {
@@ -3633,33 +3666,23 @@ class MoveOnViewModel(
             }
 
             val apiUrl = apiOutcome.url
+            var apiBlockedPath: String? = null
             if (!apiUrl.isNullOrBlank()) {
                 var finalUrl: String = apiUrl
                 var finalExternal = apiOutcome.usedExternalGateway
                 var finalCookies: List<String> = emptyList()
-                var blockedPath: String? = null
 
-                if (!finalExternal) {
+                if (finalExternal) {
+                    // External PayStation link is ready right now -> cancel web session warm-up & open immediately!
+                    webSessionJob.cancel()
+                } else {
+                    webSessionJob.await()
                     withContext(Dispatchers.IO) {
-                        val liveWebViewCookie = runCatching {
-                            CookieManager.getInstance().getCookie(base)
-                        }.getOrNull()
-                        if (!liveWebViewCookie.isNullOrBlank()) {
-                            apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
-                        }
-                        runCatching {
-                            apiClient.ensureWebSession(
-                                gatewayUrl = base,
-                                identifier = prefs.savedEmail,
-                                password = resolvedPassword,
-                                apiHash = apiHash
-                            )
-                        }
                         when (
                             val verified = apiClient.verifyAndResolveSameHostCheckoutUrl(
                                 gatewayUrl = base,
                                 candidateUrl = finalUrl,
-                                vehicles = vehicles,
+                                vehicles = cleanVehicles,
                                 periodMonths = periodMonths
                             )
                         ) {
@@ -3671,19 +3694,19 @@ class MoveOnViewModel(
                                 }
                             }
                             is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
-                                blockedPath = verified.blockedPath
+                                apiBlockedPath = verified.blockedPath
                             }
                         }
                     }
                 }
 
-                if (blockedPath == null) {
+                if (apiBlockedPath == null) {
                     _paymentCheckoutState.value = PaymentCheckoutState.Ready(
                         checkoutUrl = finalUrl,
                         label = label,
                         sessionCookies = finalCookies,
                         cookieBaseUrl = base,
-                        vehicles = vehicles,
+                        vehicles = cleanVehicles,
                         periodMonths = periodMonths,
                         autoLoginIdentifier = prefs.savedEmail.trim(),
                         autoLoginPassword = resolvedPassword
@@ -3693,28 +3716,16 @@ class MoveOnViewModel(
             }
 
             val webOutcome = if (apiOutcome.abortFallback) {
+                webSessionJob.cancel()
                 GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)
             } else {
+                webSessionJob.await()
                 withContext(Dispatchers.IO) {
-                    val liveWebViewCookie = runCatching {
-                        CookieManager.getInstance().getCookie(base)
-                    }.getOrNull()
-                    if (!liveWebViewCookie.isNullOrBlank()) {
-                        apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
-                    }
-                    runCatching {
-                        apiClient.ensureWebSession(
-                            gatewayUrl = base,
-                            identifier = prefs.savedEmail,
-                            password = resolvedPassword,
-                            apiHash = apiHash
-                        )
-                    }
                     runCatching {
                         apiClient.resolvePortalWebPaymentGatewayOutcome(
                             gatewayUrl = base,
                             apiHash = apiHash,
-                            vehicles = vehicles,
+                            vehicles = cleanVehicles,
                             periodMonths = periodMonths,
                             priorServerError = apiOutcome.serverError,
                             allowPortalShellFallback = !apiOutcome.payBillEndpointAvailable
@@ -3737,7 +3748,7 @@ class MoveOnViewModel(
                         apiClient.verifyAndResolveSameHostCheckoutUrl(
                             gatewayUrl = base,
                             candidateUrl = finalWebUrl,
-                            vehicles = vehicles,
+                            vehicles = cleanVehicles,
                             periodMonths = periodMonths
                         )
                     }
@@ -3761,7 +3772,7 @@ class MoveOnViewModel(
                         label = label,
                         sessionCookies = finalWebCookies,
                         cookieBaseUrl = base,
-                        vehicles = vehicles,
+                        vehicles = cleanVehicles,
                         periodMonths = periodMonths,
                         autoLoginIdentifier = prefs.savedEmail.trim(),
                         autoLoginPassword = resolvedPassword
@@ -3769,25 +3780,26 @@ class MoveOnViewModel(
                 } else {
                     _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
                         message = portalRedirectBlockedMessage(webBlockedPath),
-                        vehicles = vehicles,
+                        vehicles = cleanVehicles,
                         periodMonths = periodMonths
                     )
                 }
             } else {
                 val serverErr = webOutcome.serverError?.takeIf { it.isNotBlank() }
                 val message = when {
-                    serverErr != null && vehicles.size > 1 -> if (isBangla) {
-                        "সার্ভারের পেমেন্ট API একসাথে ${vehicles.size} টি গাড়ির জন্য গেটওয়ে লিংক দেয়নি (সার্ভার বার্তা: $serverErr)।"
+                    serverErr != null && cleanVehicles.size > 1 -> if (isBangla) {
+                        "সার্ভারের পেমেন্ট API একসাথে ${cleanVehicles.size} টি গাড়ির জন্য গেটওয়ে লিংক দেয়নি (সার্ভার বার্তা: $serverErr)।"
                     } else {
-                        "Server payment API did not return a combined gateway link for ${vehicles.size} vehicles (Server message: $serverErr)."
+                        "Server payment API did not return a combined gateway link for ${cleanVehicles.size} vehicles (Server message: $serverErr)."
                     }
                     serverErr != null -> if (isBangla) "সার্ভার বার্তা: $serverErr" else "Server message: $serverErr"
+                    apiBlockedPath != null -> portalRedirectBlockedMessage(apiBlockedPath!!)
                     isBangla -> "সার্ভার থেকে সরাসরি পেমেন্ট গেটওয়ে লিংক পাওয়া যায়নি। দয়া করে সার্ভারে পেমেন্ট API/গেটওয়ে কনফিগারেশন যাচাই করে আবার চেষ্টা করুন।"
                     else -> "Could not get the direct payment gateway link from the server. Please verify the payment API/gateway configuration and try again."
                 }
                 _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
                     message = message,
-                    vehicles = vehicles,
+                    vehicles = cleanVehicles,
                     periodMonths = periodMonths
                 )
             }

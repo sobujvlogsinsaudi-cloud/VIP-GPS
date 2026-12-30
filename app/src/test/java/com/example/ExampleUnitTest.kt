@@ -2062,4 +2062,113 @@ class ExampleUnitTest {
             )
         )
     }
+
+    @Test
+    fun `large fleet all-vehicles billing uses compact query params, paystation multi modes, and collision-free form fields`() {
+        val largeFleet = (1L..75L).map { id -> testVehicle(id = id, name = "Truck-$id") }
+
+        val devicesPaystation = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash_all",
+            vehicles = largeFleet,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION,
+            serverPlanId = "annual_vip"
+        )
+        assertEquals(75, devicesPaystation.count { it.first == "devices[]" })
+        assertFalse(devicesPaystation.any { it.first == "device_ids" || it.first == "device_ids[]" || it.first == "device_id[]" })
+        assertTrue(devicesPaystation.contains("gateway" to "paystation"))
+        assertTrue(devicesPaystation.contains("payment_gateway" to "paystation"))
+        assertTrue(devicesPaystation.contains("payment_method" to "paystation"))
+        assertTrue(devicesPaystation.contains("plan_id" to "annual_vip"))
+        assertTrue(devicesPaystation.contains("months" to "12"))
+        assertTrue(devicesPaystation.contains("yearly" to "1"))
+
+        val singularDeviceIdArray = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash_all",
+            vehicles = largeFleet,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY
+        )
+        assertEquals(75, singularDeviceIdArray.count { it.first == "device_id[]" })
+        assertFalse(singularDeviceIdArray.any { it.first == "device_ids" || it.first == "devices[]" || it.first == "device_ids[]" })
+        assertTrue(singularDeviceIdArray.contains("months" to "1"))
+
+        val compactSingle = com.example.data.BillingFormParser.buildCompactWebPaymentParams(
+            apiHash = "hash_all",
+            vehicles = listOf(largeFleet.first()),
+            periodMonths = 1
+        )
+        assertTrue(compactSingle.contains("device_id" to "1"))
+        assertTrue(compactSingle.contains("months" to "1"))
+        assertTrue(compactSingle.contains("billing_cycle" to "monthly"))
+
+        val compactAll = com.example.data.BillingFormParser.buildCompactWebPaymentParams(
+            apiHash = "hash_all",
+            vehicles = largeFleet,
+            periodMonths = 12
+        )
+        val expectedCsv = (1L..75L).joinToString(",")
+        assertTrue(compactAll.contains("device_ids" to expectedCsv))
+        assertFalse(compactAll.any { it.first == "devices[]" || it.first == "device_id[]" })
+        assertTrue(compactAll.contains("months" to "12"))
+        assertTrue(compactAll.contains("billing_cycle" to "yearly"))
+
+        val client = GpswoxApiClient()
+        val appendedLargeUrl = client.appendPaymentParams(
+            url = "https://moveongps.com/payments/checkout?gateway=paystation",
+            base = "https://moveongps.com",
+            vehicles = largeFleet,
+            periodMonths = 12
+        )
+        assertTrue(appendedLargeUrl.contains("device_ids="))
+        assertFalse(appendedLargeUrl.contains("devices%5B%5D=") || appendedLargeUrl.contains("devices[]="))
+        assertTrue(appendedLargeUrl.contains("months=12"))
+
+        // Fallback HTML form with >10 vehicles must never mix device_ids with device_ids[]
+        val fallbackFormHtml = """
+            <html><body>
+              <form action="/payments/checkout" method="POST">
+                <input type="hidden" name="gateway" value="paystation">
+                <select name="months"><option value="12">12 Months</option></select>
+              </form>
+            </body></html>
+        """.trimIndent()
+        val fleet25 = largeFleet.take(25)
+        val fallbackSubs = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = fallbackFormHtml,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = "https://moveongps.com",
+            vehicles = fleet25,
+            periodMonths = 12
+        )
+        assertEquals(1, fallbackSubs.size)
+        val subFields = fallbackSubs.first().fields
+        assertTrue(subFields.any { it.first == "device_ids" && it.second == (1L..25L).joinToString(",") })
+        assertEquals(25, subFields.count { it.first == "devices[]" })
+        assertFalse(subFields.any { it.first == "device_ids[]" })
+
+        // <select multiple> without [] suffix still binds every selected vehicle
+        val multiSelectHtml = """
+            <html><body>
+              <form action="/payments/checkout" method="POST">
+                <input type="hidden" name="gateway" value="paystation">
+                <select name="vehicles" multiple>
+                  <option value="1">Car 1</option>
+                  <option value="2">Car 2</option>
+                </select>
+                <select name="months"><option value="1">1 Month</option></select>
+              </form>
+            </body></html>
+        """.trimIndent()
+        val multiSelectSubs = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = multiSelectHtml,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = "https://moveongps.com",
+            vehicles = fleet25,
+            periodMonths = 1
+        )
+        assertEquals(1, multiSelectSubs.size)
+        assertEquals(25, multiSelectSubs.first().fields.count { it.first == "vehicles" })
+    }
 }
+

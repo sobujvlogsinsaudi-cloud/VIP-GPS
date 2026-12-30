@@ -77,6 +77,9 @@ import com.example.ui.PaymentCheckoutState
 import com.example.ui.theme.PlusJakartaSansFontFamily
 import com.example.ui.theme.SpaceGroteskFontFamily
 import kotlin.coroutines.resume
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -529,10 +532,14 @@ private fun DirectGatewayWebCheckout(
                         add(state.checkoutUrl)
                     }
                 }
-                for (cookieHeader in state.sessionCookies) {
-                    for (cookieUrl in targetCookieUrls) {
-                        setCookieAsync(cookieManager, cookieUrl, cookieHeader)
-                    }
+                coroutineScope {
+                    state.sessionCookies.flatMap { cookieHeader ->
+                        targetCookieUrls.map { cookieUrl ->
+                            async {
+                                setCookieAsync(cookieManager, cookieUrl, cookieHeader)
+                            }
+                        }
+                    }.awaitAll()
                 }
                 cookieManager.flush()
             }
