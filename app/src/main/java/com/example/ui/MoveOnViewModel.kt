@@ -3504,22 +3504,31 @@ class MoveOnViewModel(
         if (session.apiHash.isBlank()) return
         val resolvedPassword = resolveSessionPassword(prefs, base)
         viewModelScope.launch {
-            runCatching {
-                apiClient.ensureWebSession(
-                    gatewayUrl = base,
-                    identifier = prefs.savedEmail,
-                    password = resolvedPassword,
-                    apiHash = session.apiHash
-                )
+            launch {
+                runCatching { apiClient.prewarmGatewayConnection(base) }
             }
-            val result = runCatching {
+            var result = runCatching {
                 apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
-            }.getOrNull() ?: return@launch
-            if (result.deviceRates.isNotEmpty()) {
-                _deviceMonthlyRates.value = _deviceMonthlyRates.value + result.deviceRates
+            }.getOrNull()
+            if (result == null || (result.deviceRates.isEmpty() && result.accountDefaultRate == null)) {
+                runCatching {
+                    apiClient.ensureWebSession(
+                        gatewayUrl = base,
+                        identifier = prefs.savedEmail,
+                        password = resolvedPassword,
+                        apiHash = session.apiHash
+                    )
+                }
+                result = runCatching {
+                    apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
+                }.getOrNull()
             }
-            if (result.accountDefaultRate != null && result.accountDefaultRate > 0.0) {
-                _defaultMonthlyRate.value = result.accountDefaultRate
+            val finalResult = result ?: return@launch
+            if (finalResult.deviceRates.isNotEmpty()) {
+                _deviceMonthlyRates.value = _deviceMonthlyRates.value + finalResult.deviceRates
+            }
+            if (finalResult.accountDefaultRate != null && finalResult.accountDefaultRate > 0.0) {
+                _defaultMonthlyRate.value = finalResult.accountDefaultRate
             }
         }
     }
@@ -3597,12 +3606,6 @@ class MoveOnViewModel(
         val label = "$baseLabel$periodSuffix"
 
         val resolvedPassword = resolveSessionPassword(prefs, base)
-        val liveWebViewCookie = runCatching {
-            CookieManager.getInstance().getCookie(base)
-        }.getOrNull()
-        if (!liveWebViewCookie.isNullOrBlank()) {
-            apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
-        }
 
         _selectedVehicleDetail.value = null
         billingJob?.cancel()
@@ -3621,17 +3624,27 @@ class MoveOnViewModel(
             }
 
             if (!apiOutcome.url.isNullOrBlank()) {
-                if (!apiOutcome.usedExternalGateway) {
-                    runCatching {
-                        apiClient.ensureWebSession(
-                            gatewayUrl = base,
-                            identifier = prefs.savedEmail,
-                            password = resolvedPassword,
-                            apiHash = apiHash
-                        )
+                val cookies = if (apiOutcome.usedExternalGateway) {
+                    emptyList()
+                } else {
+                    withContext(Dispatchers.IO) {
+                        val liveWebViewCookie = runCatching {
+                            CookieManager.getInstance().getCookie(base)
+                        }.getOrNull()
+                        if (!liveWebViewCookie.isNullOrBlank()) {
+                            apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
+                        }
+                        runCatching {
+                            apiClient.ensureWebSession(
+                                gatewayUrl = base,
+                                identifier = prefs.savedEmail,
+                                password = resolvedPassword,
+                                apiHash = apiHash
+                            )
+                        }
+                        apiClient.getSessionCookieHeaders(base)
                     }
                 }
-                val cookies = apiClient.getSessionCookieHeaders(base)
                 _paymentCheckoutState.value = PaymentCheckoutState.Ready(
                     checkoutUrl = apiOutcome.url,
                     label = label,
@@ -3645,24 +3658,37 @@ class MoveOnViewModel(
                 return@launch
             }
 
-            runCatching {
-                apiClient.ensureWebSession(
-                    gatewayUrl = base,
-                    identifier = prefs.savedEmail,
-                    password = resolvedPassword,
-                    apiHash = apiHash
-                )
-            }
-            val webOutcome = runCatching {
-                apiClient.resolvePortalWebPaymentGatewayOutcome(
-                    gatewayUrl = base,
-                    apiHash = apiHash,
-                    vehicles = vehicles,
-                    periodMonths = periodMonths,
-                    priorServerError = apiOutcome.serverError
-                )
-            }.getOrElse {
+            val webOutcome = if (apiOutcome.abortFallback) {
                 GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)
+            } else {
+                withContext(Dispatchers.IO) {
+                    val liveWebViewCookie = runCatching {
+                        CookieManager.getInstance().getCookie(base)
+                    }.getOrNull()
+                    if (!liveWebViewCookie.isNullOrBlank()) {
+                        apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
+                    }
+                    runCatching {
+                        apiClient.ensureWebSession(
+                            gatewayUrl = base,
+                            identifier = prefs.savedEmail,
+                            password = resolvedPassword,
+                            apiHash = apiHash
+                        )
+                    }
+                    runCatching {
+                        apiClient.resolvePortalWebPaymentGatewayOutcome(
+                            gatewayUrl = base,
+                            apiHash = apiHash,
+                            vehicles = vehicles,
+                            periodMonths = periodMonths,
+                            priorServerError = apiOutcome.serverError,
+                            allowPortalShellFallback = !apiOutcome.payBillEndpointAvailable
+                        )
+                    }.getOrElse {
+                        GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)
+                    }
+                }
             }
 
             if (!webOutcome.url.isNullOrBlank()) {
@@ -3679,17 +3705,18 @@ class MoveOnViewModel(
                 )
             } else {
                 val serverErr = webOutcome.serverError?.takeIf { it.isNotBlank() }
-                val fallbackMsg = if (isBangla) {
-                    "সার্ভার থেকে সরাসরি পেমেন্ট গেটওয়ে লিংক পাওয়া যায়নি। দয়া করে সার্ভারে পেমেন্ট API/গেটওয়ে কনফিগারেশন যাচাই করে আবার চেষ্টা করুন।"
-                } else {
-                    "Could not get the direct payment gateway link from the server. Please verify the payment API/gateway configuration and try again."
+                val message = when {
+                    serverErr != null && vehicles.size > 1 -> if (isBangla) {
+                        "সার্ভারের পেমেন্ট API একসাথে ${vehicles.size} টি গাড়ির জন্য গেটওয়ে লিংক দেয়নি (সার্ভার বার্তা: $serverErr)।"
+                    } else {
+                        "Server payment API did not return a combined gateway link for ${vehicles.size} vehicles (Server message: $serverErr)."
+                    }
+                    serverErr != null -> if (isBangla) "সার্ভার বার্তা: $serverErr" else "Server message: $serverErr"
+                    isBangla -> "সার্ভার থেকে সরাসরি পেমেন্ট গেটওয়ে লিংক পাওয়া যায়নি। দয়া করে সার্ভারে পেমেন্ট API/গেটওয়ে কনফিগারেশন যাচাই করে আবার চেষ্টা করুন।"
+                    else -> "Could not get the direct payment gateway link from the server. Please verify the payment API/gateway configuration and try again."
                 }
                 _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
-                    message = if (serverErr != null) {
-                        if (isBangla) "সার্ভার বার্তা: $serverErr" else "Server message: $serverErr"
-                    } else {
-                        fallbackMsg
-                    },
+                    message = message,
                     vehicles = vehicles,
                     periodMonths = periodMonths
                 )

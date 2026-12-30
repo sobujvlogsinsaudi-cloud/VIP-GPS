@@ -82,8 +82,12 @@ internal object BillingFormParser {
     }
 
     internal enum class ApiPayParamMode {
+        MINIMAL_MONTHS,
         CLEAN_NUMERIC,
         TEXT_PERIOD,
+        DURATION_VALUE_TYPE,
+        MULTI_ARRAY_DEVICES,
+        MULTI_CSV_DEVICE_IDS,
         MULTI_DEVICE_COMMA,
         LEGACY_MINIMAL
     }
@@ -93,7 +97,7 @@ internal object BillingFormParser {
         vehicles: List<FleetVehicle>,
         periodMonths: Int?,
         mode: ApiPayParamMode,
-        includePostArrayAliases: Boolean
+        @Suppress("UNUSED_PARAMETER") includePostArrayAliases: Boolean = false
     ): List<Pair<String, String>> {
         val params = mutableListOf<Pair<String, String>>()
         if (apiHash.isNotBlank()) {
@@ -109,19 +113,29 @@ internal object BillingFormParser {
                 }
             }
             vehicles.size > 1 -> {
-                if (mode == ApiPayParamMode.MULTI_DEVICE_COMMA) {
-                    params += "device_id" to idsCsv
-                    params += "device_ids" to idsCsv
-                    params += "devices" to idsCsv
-                    params += "ids" to idsCsv
-                } else {
-                    params += "device_ids" to idsCsv
-                    params += "ids" to idsCsv
-                    vehicles.forEach { v ->
-                        params += "devices[]" to v.id.toString()
-                        if (includePostArrayAliases) {
-                            params += "device_ids[]" to v.id.toString()
-                            params += "ids[]" to v.id.toString()
+                when (mode) {
+                    ApiPayParamMode.MINIMAL_MONTHS,
+                    ApiPayParamMode.CLEAN_NUMERIC,
+                    ApiPayParamMode.DURATION_VALUE_TYPE -> {
+                        // Pure PHP array `device_ids[]` (never mix with scalar `device_ids`)
+                        vehicles.forEach { v -> params += "device_ids[]" to v.id.toString() }
+                    }
+                    ApiPayParamMode.MULTI_ARRAY_DEVICES -> {
+                        // Pure GPSWOX `devices[]` array
+                        vehicles.forEach { v -> params += "devices[]" to v.id.toString() }
+                    }
+                    ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
+                    ApiPayParamMode.TEXT_PERIOD -> {
+                        // Pure comma-separated `device_ids` string (never mix with `device_ids[]`)
+                        params += "device_ids" to idsCsv
+                    }
+                    ApiPayParamMode.MULTI_DEVICE_COMMA -> {
+                        params += "device_id" to idsCsv
+                        params += "ids" to idsCsv
+                    }
+                    ApiPayParamMode.LEGACY_MINIMAL -> {
+                        if (primary != null) {
+                            params += "device_id" to primary.id.toString()
                         }
                     }
                 }
@@ -129,13 +143,22 @@ internal object BillingFormParser {
         }
         if (mode != ApiPayParamMode.LEGACY_MINIMAL && periodMonths != null && periodMonths > 0) {
             val isYear = periodMonths >= 12
+            val yearsCount = (periodMonths / 12).coerceAtLeast(1).toString()
             when (mode) {
-                ApiPayParamMode.CLEAN_NUMERIC, ApiPayParamMode.MULTI_DEVICE_COMMA -> {
+                ApiPayParamMode.MINIMAL_MONTHS -> {
+                    params += "months" to periodMonths.toString()
+                }
+                ApiPayParamMode.CLEAN_NUMERIC,
+                ApiPayParamMode.MULTI_ARRAY_DEVICES,
+                ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
+                ApiPayParamMode.MULTI_DEVICE_COMMA -> {
                     params += "months" to periodMonths.toString()
                     params += "period" to periodMonths.toString()
                     params += "duration" to periodMonths.toString()
                     if (isYear) {
-                        params += "years" to (periodMonths / 12).coerceAtLeast(1).toString()
+                        params += "years" to yearsCount
+                        params += "yearly" to "1"
+                        params += "is_yearly" to "1"
                     }
                 }
                 ApiPayParamMode.TEXT_PERIOD -> {
@@ -144,12 +167,60 @@ internal object BillingFormParser {
                     params += "duration" to if (isYear) "year" else "month"
                     params += "type" to if (isYear) "yearly" else "monthly"
                     params += "billing_cycle" to if (isYear) "yearly" else "monthly"
-                    params += "plan" to if (isYear) "12" else "1"
+                    params += "plan" to if (isYear) "yearly" else "monthly"
+                    if (isYear) {
+                        params += "yearly" to "1"
+                        params += "is_yearly" to "1"
+                    }
+                }
+                ApiPayParamMode.DURATION_VALUE_TYPE -> {
+                    params += "months" to periodMonths.toString()
+                    params += "duration_type" to if (isYear) "years" else "months"
+                    params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+                    params += "plan_id" to periodMonths.toString()
+                    params += "plan" to periodMonths.toString()
                 }
                 ApiPayParamMode.LEGACY_MINIMAL -> Unit
             }
         }
         return params
+    }
+
+    internal fun buildCleanApiPaymentJson(
+        apiHash: String,
+        vehicles: List<FleetVehicle>,
+        periodMonths: Int?
+    ): String {
+        fun esc(s: String): String = s
+            .replace("\\", "\\\\")
+            .replace("\"", "\\\"")
+            .replace("\n", "\\n")
+            .replace("\r", "\\r")
+        val fields = mutableListOf<String>()
+        if (apiHash.isNotBlank()) {
+            fields += "\"user_api_hash\":\"${esc(apiHash)}\""
+        }
+        val primary = vehicles.firstOrNull()
+        if (vehicles.size == 1 && primary != null) {
+            fields += "\"device_id\":${primary.id}"
+            if (primary.imei.isNotBlank()) {
+                fields += "\"imei\":\"${esc(primary.imei)}\""
+            }
+        } else if (vehicles.size > 1) {
+            val idsJsonArray = vehicles.joinToString(prefix = "[", postfix = "]", separator = ",") { it.id.toString() }
+            fields += "\"device_ids\":$idsJsonArray"
+            fields += "\"devices\":$idsJsonArray"
+        }
+        if (periodMonths != null && periodMonths > 0) {
+            fields += "\"months\":$periodMonths"
+            fields += "\"period\":$periodMonths"
+            fields += "\"duration\":$periodMonths"
+            if (periodMonths >= 12) {
+                fields += "\"years\":${(periodMonths / 12).coerceAtLeast(1)}"
+                fields += "\"yearly\":1"
+            }
+        }
+        return fields.joinToString(prefix = "{", postfix = "}", separator = ",")
     }
 
     internal fun extractBillingFormSubmissions(

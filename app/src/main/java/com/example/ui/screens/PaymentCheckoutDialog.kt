@@ -102,7 +102,25 @@ internal fun PaymentCheckoutDialog(
     ) {
         val palette = if (isDarkTheme) DarkSettingsPalette else LightSettingsPalette
         val primaryCrimson = if (isDarkTheme) Color(0xFFE0313D) else Color(0xFFC81E2B)
+        val context = LocalContext.current
         var webViewRef by remember { mutableStateOf<WebView?>(null) }
+        val bridgeHolder = remember { CheckoutPortalBridgeHolder() }
+        var sharedWebView by remember(context) { mutableStateOf<WebView?>(null) }
+        val shouldPrewarmWebView = state is PaymentCheckoutState.Resolving || state is PaymentCheckoutState.Ready
+
+        LaunchedEffect(shouldPrewarmWebView) {
+            if (shouldPrewarmWebView && sharedWebView == null) {
+                sharedWebView = createConfiguredCheckoutWebView(context, bridgeHolder)
+            }
+        }
+
+        DisposableEffect(context) {
+            onDispose {
+                sharedWebView?.let { destroyCheckoutWebView(it) }
+                sharedWebView = null
+                webViewRef = null
+            }
+        }
 
         val titleLabel = when (state) {
             is PaymentCheckoutState.Resolving -> state.label
@@ -221,7 +239,20 @@ internal fun PaymentCheckoutDialog(
                             isBangla = isBangla,
                             palette = palette,
                             accentColor = primaryCrimson,
-                            onWebViewReady = { webViewRef = it },
+                            prewarmedWebView = sharedWebView,
+                            bridgeHolder = bridgeHolder,
+                            onWebViewReady = {
+                                sharedWebView = it
+                                webViewRef = it
+                            },
+                            onWebViewDestroyed = {
+                                if (sharedWebView === it) {
+                                    sharedWebView = null
+                                }
+                                if (webViewRef === it) {
+                                    webViewRef = null
+                                }
+                            },
                             onGatewayPageError = { reason ->
                                 onGatewayPageError(state.vehicles, state.periodMonths, reason)
                             },
@@ -417,7 +448,10 @@ private fun DirectGatewayWebCheckout(
     isBangla: Boolean,
     palette: SettingsPalette,
     accentColor: Color,
+    prewarmedWebView: WebView?,
+    bridgeHolder: CheckoutPortalBridgeHolder,
     onWebViewReady: (WebView) -> Unit,
+    onWebViewDestroyed: (WebView) -> Unit,
     onGatewayPageError: (String) -> Unit,
     onPaymentCompleted: () -> Unit,
     onShowMessage: (String) -> Unit,
@@ -432,52 +466,7 @@ private fun DirectGatewayWebCheckout(
     val latestIsBangla by rememberUpdatedState(isBangla)
 
     val webView = remember(context) {
-        runCatching {
-            WebView(context).apply {
-                layoutParams = ViewGroup.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.MATCH_PARENT
-                )
-                settings.apply {
-                    javaScriptEnabled = true
-                    domStorageEnabled = true
-                    databaseEnabled = true
-                    loadsImagesAutomatically = true
-                    blockNetworkImage = false
-                    loadWithOverviewMode = true
-                    useWideViewPort = true
-                    setSupportZoom(true)
-                    builtInZoomControls = true
-                    displayZoomControls = false
-                    setSupportMultipleWindows(true)
-                    javaScriptCanOpenWindowsAutomatically = true
-                    mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
-                    com.example.ui.components.WebViewSecurityHelper.hardenWebSettings(this, allowGeolocation = false)
-                }
-                val cookieManager = CookieManager.getInstance()
-                cookieManager.setAcceptCookie(true)
-                cookieManager.setAcceptThirdPartyCookies(this, true)
-                addJavascriptInterface(
-                    object {
-                        @JavascriptInterface
-                        fun onPortalShellBlocked(blockedPath: String?) {
-                            post {
-                                if (!webViewAlive) return@post
-                                val cleanPath = blockedPath?.trim().orEmpty().ifBlank { "/objects" }
-                                latestOnGatewayPageError(
-                                    if (latestIsBangla) {
-                                        "সার্ভার থেকে এই অ্যাকাউন্টের পেমেন্ট লিংকটি সরাসরি পেমেন্ট গেটওয়েতে না গিয়ে $cleanPath পেজে রিডাইরেক্ট হচ্ছে। দয়া করে সার্ভারে PayStation / পেমেন্ট পারমিশন যাচাই করে আবার চেষ্টা করুন।"
-                                    } else {
-                                        "The server redirected billing back to $cleanPath instead of opening the PayStation gateway. Please check the account billing permission or server gateway configuration and retry."
-                                    }
-                                )
-                            }
-                        }
-                    },
-                    "VipGpsCheckoutBridge"
-                )
-            }
-        }.getOrNull()
+        prewarmedWebView ?: createConfiguredCheckoutWebView(context, bridgeHolder)
     }
 
     if (webView == null) {
@@ -493,6 +482,26 @@ private fun DirectGatewayWebCheckout(
         return
     }
 
+    DisposableEffect(webView) {
+        bridgeHolder.onBlocked = { blockedPath ->
+            webView.post {
+                if (!webViewAlive) return@post
+                val cleanPath = blockedPath?.trim().orEmpty().ifBlank { "/objects" }
+                latestOnGatewayPageError(
+                    if (latestIsBangla) {
+                        "সার্ভার থেকে এই অ্যাকাউন্টের পেমেন্ট লিংকটি সরাসরি পেমেন্ট গেটওয়েতে না গিয়ে $cleanPath পেজে রিডাইরেক্ট হচ্ছে। দয়া করে সার্ভারে PayStation / পেমেন্ট পারমিশন যাচাই করে আবার চেষ্টা করুন।"
+                    } else {
+                        "The server redirected billing back to $cleanPath instead of opening the PayStation gateway. Please check the account billing permission or server gateway configuration and retry."
+                    }
+                )
+            }
+        }
+        onDispose {
+            bridgeHolder.onBlocked = null
+            runCatching { webView.stopLoading() }
+        }
+    }
+
     BackHandler {
         val canStepBack = webViewAlive && runCatching { webView.canGoBack() }.getOrDefault(false)
         if (canStepBack) {
@@ -506,35 +515,17 @@ private fun DirectGatewayWebCheckout(
         onWebViewReady(webView)
     }
 
-    DisposableEffect(webView) {
-        onDispose {
-            val wasAlive = webViewAlive
-            webViewAlive = false
-            if (wasAlive) {
-                runCatching {
-                    webView.stopLoading()
-                    webView.loadUrl("about:blank")
-                    webView.clearHistory()
-                    webView.removeAllViews()
-                    (webView.parent as? ViewGroup)?.removeView(webView)
-                    webView.destroy()
-                }
-            }
-        }
-    }
-
     LaunchedEffect(state.checkoutUrl, state.sessionCookies, state.cookieBaseUrl) {
         if (!webViewAlive) return@LaunchedEffect
         runCatching {
-            val cookieManager = CookieManager.getInstance()
-            cookieManager.setAcceptCookie(true)
-            cookieManager.setAcceptThirdPartyCookies(webView, true)
-            if (state.sessionCookies.isNotEmpty() && state.cookieBaseUrl.isNotBlank()) {
+            val samePortalHost = isSamePortalHostForCheckout(state.checkoutUrl, state.cookieBaseUrl)
+            if (samePortalHost && state.sessionCookies.isNotEmpty() && state.cookieBaseUrl.isNotBlank()) {
+                val cookieManager = CookieManager.getInstance()
+                cookieManager.setAcceptCookie(true)
+                cookieManager.setAcceptThirdPartyCookies(webView, true)
                 val targetCookieUrls = buildList {
                     add(state.cookieBaseUrl)
-                    if (isSamePortalHostForCheckout(state.checkoutUrl, state.cookieBaseUrl) &&
-                        state.checkoutUrl != state.cookieBaseUrl
-                    ) {
+                    if (state.checkoutUrl != state.cookieBaseUrl) {
                         add(state.checkoutUrl)
                     }
                 }
@@ -651,11 +642,9 @@ private fun DirectGatewayWebCheckout(
                 detail: android.webkit.RenderProcessGoneDetail?
             ): Boolean {
                 webViewAlive = false
-                runCatching {
-                    view?.stopLoading()
-                    view?.removeAllViews()
-                    (view?.parent as? ViewGroup)?.removeView(view)
-                    view?.destroy()
+                if (view != null) {
+                    destroyCheckoutWebView(view)
+                    onWebViewDestroyed(view)
                 }
                 onGatewayPageError(state.checkoutUrl)
                 return true
@@ -768,7 +757,10 @@ private fun DirectGatewayWebCheckout(
             .background(palette.cardBg)
     ) {
         AndroidView(
-            factory = { webView },
+            factory = {
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView
+            },
             modifier = Modifier
                 .fillMaxSize()
                 .testTag("payment_checkout_webview")
@@ -784,6 +776,63 @@ private fun DirectGatewayWebCheckout(
                     .align(Alignment.TopCenter)
             )
         }
+    }
+}
+
+private class CheckoutPortalBridgeHolder(
+    @Volatile var onBlocked: ((String?) -> Unit)? = null
+)
+
+@SuppressLint("SetJavaScriptEnabled")
+private fun createConfiguredCheckoutWebView(
+    context: android.content.Context,
+    bridgeHolder: CheckoutPortalBridgeHolder
+): WebView? = runCatching {
+    WebView(context).apply {
+        layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        settings.apply {
+            javaScriptEnabled = true
+            domStorageEnabled = true
+            databaseEnabled = true
+            cacheMode = WebSettings.LOAD_DEFAULT
+            loadsImagesAutomatically = true
+            blockNetworkImage = false
+            loadWithOverviewMode = true
+            useWideViewPort = true
+            setSupportZoom(true)
+            builtInZoomControls = true
+            displayZoomControls = false
+            setSupportMultipleWindows(true)
+            javaScriptCanOpenWindowsAutomatically = true
+            mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+            com.example.ui.components.WebViewSecurityHelper.hardenWebSettings(this, allowGeolocation = false)
+        }
+        val cookieManager = CookieManager.getInstance()
+        cookieManager.setAcceptCookie(true)
+        cookieManager.setAcceptThirdPartyCookies(this, true)
+        addJavascriptInterface(
+            object {
+                @JavascriptInterface
+                fun onPortalShellBlocked(blockedPath: String?) {
+                    bridgeHolder.onBlocked?.invoke(blockedPath)
+                }
+            },
+            "VipGpsCheckoutBridge"
+        )
+    }
+}.getOrNull()
+
+private fun destroyCheckoutWebView(webView: WebView) {
+    runCatching {
+        webView.stopLoading()
+        webView.loadUrl("about:blank")
+        webView.clearHistory()
+        webView.removeAllViews()
+        (webView.parent as? ViewGroup)?.removeView(webView)
+        webView.destroy()
     }
 }
 

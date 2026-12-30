@@ -961,6 +961,190 @@ class ExampleRobolectricTest {
         )
         assertNull(com.example.data.GpswoxApiClient.extractPaymentUrlFromJson(portalShellJson, base))
     }
+
+    @Test
+    fun `resolveDirectApiPaymentGatewayOutcome resolves 1m, 1y, and 116-vehicle api_pay_bill directly and avoids objects redirect`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val payload = "$query&$body"
+                val contentType = exchange.requestHeaders.getFirst("Content-Type").orEmpty()
+                val (status, json) = when {
+                    // Reject mixed scalar + array collision just like strict PHP controllers
+                    body.contains("device_ids=") && body.contains("device_ids%5B%5D=") ->
+                        500 to "<html>PHP TypeError</html>"
+                    // Accept JSON body or CSV or pure array for multi-vehicle
+                    contentType.contains("application/json") && body.contains("\"device_ids\":[") ->
+                        200 to """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-MULTI-JSON"}"""
+                    body.contains("device_ids=") && body.contains("116") && !body.contains("device_ids%5B%5D=") ->
+                        200 to """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-MULTI-116"}"""
+                    // Accept 1-year single vehicle
+                    payload.contains("device_id=458") && payload.contains("months=12") ->
+                        200 to """{"status":1,"url":"https://api.paystation.com.bd/checkout/DBILL-YEAR-458"}"""
+                    // Accept 1-month single vehicle
+                    payload.contains("device_id=458") && payload.contains("months=1") ->
+                        200 to """\uFEFF{"status":1,"data":{"paymentUrl":"https://api.paystation.com.bd/checkout/DBILL-MONTH-458"}}"""
+                    else ->
+                        422 to """{"status":0,"message":"Unsupported billing request"}"""
+                }
+                val bytes = json.replace("\\uFEFF", "\uFEFF").toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.createContext("/payments/subscriptions") { exchange ->
+                exchange.responseHeaders.add("Location", "http://127.0.0.1:${server.address.port}/objects")
+                exchange.sendResponseHeaders(302, -1)
+                exchange.close()
+            }
+            server.start()
+
+            fun makeTestVehicle(id: Long, name: String, imei: String = "12345") = com.example.data.FleetVehicle(
+                id = id,
+                name = name,
+                imei = imei,
+                plateNumber = name,
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true
+            )
+
+            val base = "http://127.0.0.1:${server.address.port}"
+            val apiClient = com.example.data.GpswoxApiClient()
+            val single = listOf(makeTestVehicle(id = 458L, name = "Car 458", imei = "12345"))
+
+            val monthOut = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "real_hash_123", single, 1)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-MONTH-458", monthOut.url)
+            assertTrue(monthOut.usedExternalGateway)
+
+            val yearOut = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "real_hash_123", single, 12)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-YEAR-458", yearOut.url)
+            assertTrue(yearOut.usedExternalGateway)
+
+            val bulk116 = (1L..116L).map { idx ->
+                makeTestVehicle(id = idx, name = "Car $idx")
+            }
+            val bulkOut = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "real_hash_123", bulk116, 1)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-MULTI-116", bulkOut.url)
+            assertTrue(bulkOut.usedExternalGateway)
+
+            // Verify portal web fallback does NOT return /payments/subscriptions -> /objects redirect when api/pay_bill exists
+            val webBlocked = apiClient.resolvePortalWebPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "real_hash_123",
+                vehicles = bulk116,
+                periodMonths = 12,
+                priorServerError = "Bulk rejected",
+                allowPortalShellFallback = false
+            )
+            assertNull(webBlocked.url)
+            assertEquals("Bulk rejected", webBlocked.serverError)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `resolvedPayBillStrategyByHost reuses winning strategy in 1 HTTP request across checkout retry and fast-aborts 429`() = kotlinx.coroutines.runBlocking {
+        val payBillRequests = java.util.concurrent.atomic.AtomicInteger(0)
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            server.createContext("/api/pay_bill") { exchange ->
+                val count = payBillRequests.incrementAndGet()
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val payload = "$query&$body"
+                val (status, json) = when {
+                    payload.contains("trigger_rate_limit") ->
+                        429 to """{"status":0,"message":"Too many requests"}"""
+                    // Single vehicle 1y ONLY accepts duration_value=1&duration_type=years (Batch 2)
+                    payload.contains("device_id=458") && payload.contains("duration_value=1") && payload.contains("duration_type=years") ->
+                        200 to """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-DUR-458-$count"}"""
+                    // Multi vehicle ONLY accepts CSV device_ids=1,2,3 (Batch 1 concurrent race)
+                    body.contains("device_ids=1%2C2%2C3") || body.contains("device_ids=1,2,3") ->
+                        200 to """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-CSV-$count"}"""
+                    else ->
+                        422 to """{"status":0,"message":"Unsupported params"}"""
+                }
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+
+            fun makeVehicle(id: Long) = com.example.data.FleetVehicle(
+                id = id,
+                name = "Car $id",
+                imei = "IMEI$id",
+                plateNumber = "P-$id",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true
+            )
+
+            val base = "http://127.0.0.1:${server.address.port}"
+            val apiClient = com.example.data.GpswoxApiClient()
+            val single = listOf(makeVehicle(458L))
+            val multi = listOf(makeVehicle(1L), makeVehicle(2L), makeVehicle(3L))
+
+            // 1st single-vehicle 1y call discovers DURATION_VALUE_TYPE cleanly
+            val y1 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "hash_ok", single, 12)
+            assertTrue(y1.url.orEmpty().contains("DBILL-DUR-458-"))
+            assertTrue(y1.usedExternalGateway)
+
+            // Clear payment URL cache (simulates checkout dismiss/retry) -> winning strategy MUST remain cached -> exactly 1 HTTP request!
+            apiClient.clearResolvedPaymentCache()
+            val beforeSingleRetry = payBillRequests.get()
+            val y2 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "hash_ok", single, 12)
+            val afterSingleRetry = payBillRequests.get()
+            assertEquals(1, afterSingleRetry - beforeSingleRetry)
+            assertTrue(y2.url.orEmpty().contains("DBILL-DUR-458-"))
+
+            // 1st multi-vehicle call discovers CSV in concurrent batch
+            val m1 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "hash_ok", multi, 1)
+            assertTrue(m1.url.orEmpty().contains("DBILL-CSV-"))
+
+            // Clear payment URL cache -> 2nd multi-vehicle call hits CSV directly in 1 HTTP request!
+            apiClient.clearResolvedPaymentCache()
+            val beforeMultiRetry = payBillRequests.get()
+            val m2 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "hash_ok", multi, 1)
+            val afterMultiRetry = payBillRequests.get()
+            assertEquals(1, afterMultiRetry - beforeMultiRetry)
+            assertTrue(m2.url.orEmpty().contains("DBILL-CSV-"))
+
+            // 429 rate-limit response sets abortFallback = true to avoid spamming web probes
+            apiClient.clearResolvedPaymentCache()
+            val rateLimited = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "trigger_rate_limit", single, 12)
+            assertNull(rateLimited.url)
+            assertTrue(rateLimited.abortFallback)
+            assertTrue(rateLimited.payBillEndpointAvailable)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
 
 

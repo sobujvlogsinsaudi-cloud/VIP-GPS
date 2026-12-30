@@ -1891,71 +1891,111 @@ class ExampleUnitTest {
     }
 
     @Test
-    fun `buildCleanApiPaymentParams separates clean numeric, text period, multi comma, and legacy minimal modes`() {
+    fun `buildCleanApiPaymentParams separates collision-free minimal, numeric, text period, duration value, array, csv, and json modes`() {
         val single = listOf(testVehicle(id = 458L, name = "A").copy(imei = "353612098765432"))
         val multi = listOf(testVehicle(id = 101L, name = "V1"), testVehicle(id = 102L, name = "V2"))
+
+        val minimalYear = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS
+        )
+        assertTrue(minimalYear.contains("user_api_hash" to "hash123"))
+        assertTrue(minimalYear.contains("device_id" to "458"))
+        assertTrue(minimalYear.contains("months" to "12"))
+        assertFalse(minimalYear.any { it.first == "period" || it.first == "duration" })
 
         val cleanSingleYear = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
             apiHash = "hash123",
             vehicles = single,
             periodMonths = 12,
-            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC,
-            includePostArrayAliases = false
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC
         )
-        assertTrue(cleanSingleYear.contains("user_api_hash" to "hash123"))
-        assertTrue(cleanSingleYear.contains("device_id" to "458"))
-        assertTrue(cleanSingleYear.contains("imei" to "353612098765432"))
         assertTrue(cleanSingleYear.contains("months" to "12"))
         assertTrue(cleanSingleYear.contains("period" to "12"))
         assertTrue(cleanSingleYear.contains("duration" to "12"))
         assertTrue(cleanSingleYear.contains("years" to "1"))
+        assertTrue(cleanSingleYear.contains("yearly" to "1"))
         assertFalse(cleanSingleYear.any { it.second == "year" || it.second == "month" })
 
         val textYear = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
             apiHash = "hash123",
             vehicles = single,
             periodMonths = 12,
-            mode = com.example.data.BillingFormParser.ApiPayParamMode.TEXT_PERIOD,
-            includePostArrayAliases = false
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.TEXT_PERIOD
         )
         assertTrue(textYear.contains("period" to "yearly"))
         assertTrue(textYear.contains("duration" to "year"))
         assertTrue(textYear.contains("billing_cycle" to "yearly"))
-        assertTrue(textYear.contains("plan" to "12"))
+        assertTrue(textYear.contains("plan" to "yearly"))
 
+        val durationTypeYear = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE
+        )
+        assertTrue(durationTypeYear.contains("duration_type" to "years"))
+        assertTrue(durationTypeYear.contains("duration_value" to "1"))
+        assertTrue(durationTypeYear.contains("plan_id" to "12"))
+
+        // Multi-vehicle array mode must NOT mix scalar `device_ids` and array `device_ids[]`
         val cleanMulti = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
             apiHash = "hash123",
             vehicles = multi,
             periodMonths = 1,
-            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC,
-            includePostArrayAliases = true
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC
         )
-        assertFalse(cleanMulti.any { it.first == "device_id" })
-        assertTrue(cleanMulti.contains("device_ids" to "101,102"))
-        assertTrue(cleanMulti.contains("ids" to "101,102"))
-        assertTrue(cleanMulti.contains("devices[]" to "101"))
+        assertFalse(cleanMulti.any { it.first == "device_id" || it.first == "device_ids" || it.first == "ids" })
+        assertTrue(cleanMulti.contains("device_ids[]" to "101"))
         assertTrue(cleanMulti.contains("device_ids[]" to "102"))
-        assertTrue(cleanMulti.contains("ids[]" to "102"))
+
+        val devicesArrMulti = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = multi,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_ARRAY_DEVICES
+        )
+        assertFalse(devicesArrMulti.any { it.first == "device_ids" || it.first == "device_ids[]" })
+        assertTrue(devicesArrMulti.contains("devices[]" to "101"))
+        assertTrue(devicesArrMulti.contains("devices[]" to "102"))
+
+        val csvMulti = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = multi,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS
+        )
+        assertFalse(csvMulti.any { it.first == "device_ids[]" || it.first == "devices[]" })
+        assertTrue(csvMulti.contains("device_ids" to "101,102"))
 
         val commaMulti = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
             apiHash = "hash123",
             vehicles = multi,
             periodMonths = 12,
-            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_DEVICE_COMMA,
-            includePostArrayAliases = false
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_DEVICE_COMMA
         )
         assertTrue(commaMulti.contains("device_id" to "101,102"))
-        assertTrue(commaMulti.contains("devices" to "101,102"))
+        assertTrue(commaMulti.contains("ids" to "101,102"))
         assertTrue(commaMulti.contains("months" to "12"))
 
         val legacySingle = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
             apiHash = "hash123",
             vehicles = single,
             periodMonths = 1,
-            mode = com.example.data.BillingFormParser.ApiPayParamMode.LEGACY_MINIMAL,
-            includePostArrayAliases = false
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.LEGACY_MINIMAL
         )
         assertEquals(3, legacySingle.size)
         assertFalse(legacySingle.any { it.first == "months" || it.first == "duration" })
+
+        val jsonMultiYear = com.example.data.BillingFormParser.buildCleanApiPaymentJson(
+            apiHash = "hash123",
+            vehicles = multi,
+            periodMonths = 12
+        )
+        assertTrue(jsonMultiYear.contains("\"device_ids\":[101,102]"))
+        assertTrue(jsonMultiYear.contains("\"months\":12"))
+        assertTrue(jsonMultiYear.contains("\"yearly\":1"))
     }
 }
