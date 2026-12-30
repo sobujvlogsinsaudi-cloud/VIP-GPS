@@ -1145,6 +1145,181 @@ class ExampleRobolectricTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `payment resolver follows same-host checkout redirects and form POST 405 fallback to PayStation while blocking objects shell leaks`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val payload = "$query&$body"
+                val (status, headers, json) = when {
+                    payload.contains("device_id=701") ->
+                        Triple(
+                            200,
+                            emptyMap<String, String>(),
+                            """{"status":1,"payment_url":"$base/payments/checkout?token=T701"}"""
+                        )
+                    payload.contains("device_id=702") && payload.contains("gateway=paystation") && payload.contains("months=1") ->
+                        Triple(
+                            200,
+                            emptyMap<String, String>(),
+                            """{"status":1,"html":"<script>window.location.href='https:\\u002F\\u002Fapi.paystation.com.bd\\u002Fcheckout\\u002FDBILL-702';</script>"}"""
+                        )
+                    payload.contains("device_id=703") && payload.contains("duration_months=1") ->
+                        Triple(
+                            200,
+                            emptyMap<String, String>(),
+                            """{"status":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-COMPAT-703"}"""
+                        )
+                    else ->
+                        Triple(
+                            422,
+                            emptyMap<String, String>(),
+                            """{"status":0,"message":"Unsupported"}"""
+                        )
+                }
+                headers.forEach { (k, v) -> exchange.responseHeaders.add(k, v) }
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(status, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.createContext("/payments/checkout") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                if (exchange.requestMethod.equals("POST", ignoreCase = true)) {
+                    val empty = ByteArray(0)
+                    exchange.sendResponseHeaders(405, empty.size.toLong())
+                    exchange.responseBody.use { it.write(empty) }
+                } else if (query.contains("token=T701") ||
+                    (query.contains("gateway=paystation") && query.contains("months=12") && !query.contains("device_id=999"))
+                ) {
+                    exchange.responseHeaders.add("Location", "https://api.paystation.com.bd/checkout/DBILL-REDIRECT-$query")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                } else {
+                    exchange.responseHeaders.add("Location", "$base/objects")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                }
+            }
+            server.createContext("/payments/subscriptions") { exchange ->
+                if (exchange.requestURI.rawQuery.orEmpty().contains("device_id=888")) {
+                    val html = """
+                        <html><body>
+                          <form action="/payments/checkout" method="POST">
+                            <input type="hidden" name="gateway" value="paystation">
+                            <select name="months"><option value="12">12 Months</option></select>
+                          </form>
+                        </body></html>
+                    """.trimIndent().toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "text/html")
+                    exchange.sendResponseHeaders(200, html.size.toLong())
+                    exchange.responseBody.use { it.write(html) }
+                } else {
+                    exchange.responseHeaders.add("Location", "$base/objects")
+                    exchange.sendResponseHeaders(302, -1)
+                    exchange.close()
+                }
+            }
+            server.createContext("/objects") { exchange ->
+                val html = """
+                    <html><body>
+                      <a href="$base/payments/subscriptions">Subscriptions</a>
+                    </body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "text/html")
+                exchange.sendResponseHeaders(200, html.size.toLong())
+                exchange.responseBody.use { it.write(html) }
+            }
+            server.start()
+
+            fun makeVehicle(id: Long) = com.example.data.FleetVehicle(
+                id = id,
+                name = "Car $id",
+                imei = "IMEI$id",
+                plateNumber = "P-$id",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true
+            )
+
+            val apiClient = com.example.data.GpswoxApiClient()
+
+            // 1. Same-host payment_url returned by api/pay_bill is followed cleanly to PayStation
+            val out701 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "real_hash_ok", listOf(makeVehicle(701L)), 1)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-REDIRECT-token=T701", out701.url)
+            assertTrue(out701.usedExternalGateway)
+
+            // 2. gateway=paystation mode + \u002F escaped URL inside JSON resolves cleanly
+            val out702 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "real_hash_ok", listOf(makeVehicle(702L)), 1)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-702", out702.url)
+            assertTrue(out702.usedExternalGateway)
+
+            // 3. FULL_COMPAT duration_months=1 mode works cleanly
+            val out703 = apiClient.resolveDirectApiPaymentGatewayOutcome(base, "real_hash_ok", listOf(makeVehicle(703L)), 1)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-COMPAT-703", out703.url)
+            assertTrue(out703.usedExternalGateway)
+
+            // 4. POST -> 405 on /payments/checkout retries via GET with form fields and resolves to PayStation
+            val out888 = apiClient.resolvePortalWebPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "real_hash_ok",
+                vehicles = listOf(makeVehicle(888L)),
+                periodMonths = 12,
+                allowPortalShellFallback = false
+            )
+            assertTrue(out888.url.orEmpty().startsWith("https://api.paystation.com.bd/checkout/DBILL-REDIRECT-"))
+            assertTrue(out888.usedExternalGateway)
+
+            // 5. allowPortalShellFallback = false + 302 to /objects NEVER returns /payments/subscriptions or /objects
+            val blocked = apiClient.resolvePortalWebPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "real_hash_ok",
+                vehicles = listOf(makeVehicle(999L)),
+                periodMonths = 1,
+                allowPortalShellFallback = false
+            )
+            assertNull(blocked.url)
+
+            // 6. verifyAndResolveSameHostCheckoutUrl catches /objects redirect before WebView ever loads
+            val verifiedBlocked = apiClient.verifyAndResolveSameHostCheckoutUrl(
+                gatewayUrl = base,
+                candidateUrl = "$base/payments/subscriptions",
+                vehicles = listOf(makeVehicle(999L)),
+                periodMonths = 1
+            )
+            assertTrue(verifiedBlocked is com.example.data.GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell)
+
+            val verifiedExt = apiClient.verifyAndResolveSameHostCheckoutUrl(
+                gatewayUrl = base,
+                candidateUrl = "$base/payments/checkout?token=T701",
+                vehicles = listOf(makeVehicle(701L)),
+                periodMonths = 1
+            )
+            assertEquals(
+                com.example.data.GpswoxApiClient.SameHostCheckoutResolution.ResolvedUrl(
+                    url = "https://api.paystation.com.bd/checkout/DBILL-REDIRECT-token=T701",
+                    isExternalGateway = true
+                ),
+                verifiedExt
+            )
+        } finally {
+            server.stop(0)
+        }
+    }
 }
 
 

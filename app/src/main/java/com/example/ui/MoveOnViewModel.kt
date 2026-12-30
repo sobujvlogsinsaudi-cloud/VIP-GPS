@@ -3612,6 +3612,15 @@ class MoveOnViewModel(
         _paymentCheckoutState.value = PaymentCheckoutState.Resolving(label = label)
 
         billingJob = viewModelScope.launch {
+            fun portalRedirectBlockedMessage(cleanPath: String): String {
+                val safePath = cleanPath.trim().ifBlank { "/objects" }
+                return if (isBangla) {
+                    "সার্ভার থেকে এই অ্যাকাউন্টের পেমেন্ট লিংকটি সরাসরি পেমেন্ট গেটওয়েতে না গিয়ে $safePath পেজে রিডাইরেক্ট হচ্ছে। দয়া করে সার্ভারে PayStation / পেমেন্ট পারমিশন যাচাই করে আবার চেষ্টা করুন।"
+                } else {
+                    "The server redirected billing back to $safePath instead of opening the PayStation gateway. Please check the account billing permission or server gateway configuration and retry."
+                }
+            }
+
             val apiOutcome = runCatching {
                 apiClient.resolveDirectApiPaymentGatewayOutcome(
                     gatewayUrl = base,
@@ -3623,10 +3632,14 @@ class MoveOnViewModel(
                 GpswoxApiClient.DirectPaymentGatewayOutcome()
             }
 
-            if (!apiOutcome.url.isNullOrBlank()) {
-                val cookies = if (apiOutcome.usedExternalGateway) {
-                    emptyList()
-                } else {
+            val apiUrl = apiOutcome.url
+            if (!apiUrl.isNullOrBlank()) {
+                var finalUrl: String = apiUrl
+                var finalExternal = apiOutcome.usedExternalGateway
+                var finalCookies: List<String> = emptyList()
+                var blockedPath: String? = null
+
+                if (!finalExternal) {
                     withContext(Dispatchers.IO) {
                         val liveWebViewCookie = runCatching {
                             CookieManager.getInstance().getCookie(base)
@@ -3642,20 +3655,41 @@ class MoveOnViewModel(
                                 apiHash = apiHash
                             )
                         }
-                        apiClient.getSessionCookieHeaders(base)
+                        when (
+                            val verified = apiClient.verifyAndResolveSameHostCheckoutUrl(
+                                gatewayUrl = base,
+                                candidateUrl = finalUrl,
+                                vehicles = vehicles,
+                                periodMonths = periodMonths
+                            )
+                        ) {
+                            is GpswoxApiClient.SameHostCheckoutResolution.ResolvedUrl -> {
+                                finalUrl = verified.url
+                                finalExternal = verified.isExternalGateway
+                                if (!finalExternal) {
+                                    finalCookies = apiClient.getSessionCookieHeaders(base)
+                                }
+                            }
+                            is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
+                                blockedPath = verified.blockedPath
+                            }
+                        }
                     }
                 }
-                _paymentCheckoutState.value = PaymentCheckoutState.Ready(
-                    checkoutUrl = apiOutcome.url,
-                    label = label,
-                    sessionCookies = cookies,
-                    cookieBaseUrl = base,
-                    vehicles = vehicles,
-                    periodMonths = periodMonths,
-                    autoLoginIdentifier = prefs.savedEmail.trim(),
-                    autoLoginPassword = resolvedPassword
-                )
-                return@launch
+
+                if (blockedPath == null) {
+                    _paymentCheckoutState.value = PaymentCheckoutState.Ready(
+                        checkoutUrl = finalUrl,
+                        label = label,
+                        sessionCookies = finalCookies,
+                        cookieBaseUrl = base,
+                        vehicles = vehicles,
+                        periodMonths = periodMonths,
+                        autoLoginIdentifier = prefs.savedEmail.trim(),
+                        autoLoginPassword = resolvedPassword
+                    )
+                    return@launch
+                }
             }
 
             val webOutcome = if (apiOutcome.abortFallback) {
@@ -3691,18 +3725,54 @@ class MoveOnViewModel(
                 }
             }
 
-            if (!webOutcome.url.isNullOrBlank()) {
-                val cookies = apiClient.getSessionCookieHeaders(base)
-                _paymentCheckoutState.value = PaymentCheckoutState.Ready(
-                    checkoutUrl = webOutcome.url,
-                    label = label,
-                    sessionCookies = cookies,
-                    cookieBaseUrl = base,
-                    vehicles = vehicles,
-                    periodMonths = periodMonths,
-                    autoLoginIdentifier = prefs.savedEmail.trim(),
-                    autoLoginPassword = resolvedPassword
-                )
+            val webUrl = webOutcome.url
+            if (!webUrl.isNullOrBlank()) {
+                var finalWebUrl: String = webUrl
+                var finalWebExternal = webOutcome.usedExternalGateway
+                var finalWebCookies: List<String> = emptyList()
+                var webBlockedPath: String? = null
+
+                if (!finalWebExternal) {
+                    val verified = withContext(Dispatchers.IO) {
+                        apiClient.verifyAndResolveSameHostCheckoutUrl(
+                            gatewayUrl = base,
+                            candidateUrl = finalWebUrl,
+                            vehicles = vehicles,
+                            periodMonths = periodMonths
+                        )
+                    }
+                    when (verified) {
+                        is GpswoxApiClient.SameHostCheckoutResolution.ResolvedUrl -> {
+                            finalWebUrl = verified.url
+                            finalWebExternal = verified.isExternalGateway
+                            if (!finalWebExternal) {
+                                finalWebCookies = apiClient.getSessionCookieHeaders(base)
+                            }
+                        }
+                        is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
+                            webBlockedPath = verified.blockedPath
+                        }
+                    }
+                }
+
+                if (webBlockedPath == null) {
+                    _paymentCheckoutState.value = PaymentCheckoutState.Ready(
+                        checkoutUrl = finalWebUrl,
+                        label = label,
+                        sessionCookies = finalWebCookies,
+                        cookieBaseUrl = base,
+                        vehicles = vehicles,
+                        periodMonths = periodMonths,
+                        autoLoginIdentifier = prefs.savedEmail.trim(),
+                        autoLoginPassword = resolvedPassword
+                    )
+                } else {
+                    _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
+                        message = portalRedirectBlockedMessage(webBlockedPath),
+                        vehicles = vehicles,
+                        periodMonths = periodMonths
+                    )
+                }
             } else {
                 val serverErr = webOutcome.serverError?.takeIf { it.isNotBlank() }
                 val message = when {

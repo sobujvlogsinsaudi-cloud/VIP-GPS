@@ -86,6 +86,9 @@ internal object BillingFormParser {
         CLEAN_NUMERIC,
         TEXT_PERIOD,
         DURATION_VALUE_TYPE,
+        FULL_COMPAT,
+        GATEWAY_PAYSTATION,
+        CLEAN_DEVICE_ID_ONLY,
         MULTI_ARRAY_DEVICES,
         MULTI_CSV_DEVICE_IDS,
         MULTI_DEVICE_COMMA,
@@ -97,8 +100,17 @@ internal object BillingFormParser {
         vehicles: List<FleetVehicle>,
         periodMonths: Int?,
         mode: ApiPayParamMode,
-        @Suppress("UNUSED_PARAMETER") includePostArrayAliases: Boolean = false
+        includePostArrayAliases: Boolean = false,
+        serverPlanId: String? = null
     ): List<Pair<String, String>> {
+        if (mode == ApiPayParamMode.FULL_COMPAT) {
+            return buildPaymentParams(
+                apiHash = apiHash,
+                vehicles = vehicles,
+                periodMonths = periodMonths,
+                includePostArrayAliases = includePostArrayAliases
+            )
+        }
         val params = mutableListOf<Pair<String, String>>()
         if (apiHash.isNotBlank()) {
             params += "user_api_hash" to apiHash
@@ -108,7 +120,7 @@ internal object BillingFormParser {
         when {
             vehicles.size == 1 && primary != null -> {
                 params += "device_id" to primary.id.toString()
-                if (primary.imei.isNotBlank()) {
+                if (mode != ApiPayParamMode.CLEAN_DEVICE_ID_ONLY && primary.imei.isNotBlank()) {
                     params += "imei" to primary.imei
                 }
             }
@@ -125,7 +137,9 @@ internal object BillingFormParser {
                         vehicles.forEach { v -> params += "devices[]" to v.id.toString() }
                     }
                     ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
-                    ApiPayParamMode.TEXT_PERIOD -> {
+                    ApiPayParamMode.TEXT_PERIOD,
+                    ApiPayParamMode.GATEWAY_PAYSTATION,
+                    ApiPayParamMode.CLEAN_DEVICE_ID_ONLY -> {
                         // Pure comma-separated `device_ids` string (never mix with `device_ids[]`)
                         params += "device_ids" to idsCsv
                     }
@@ -138,6 +152,7 @@ internal object BillingFormParser {
                             params += "device_id" to primary.id.toString()
                         }
                     }
+                    ApiPayParamMode.FULL_COMPAT -> Unit
                 }
             }
         }
@@ -149,6 +164,7 @@ internal object BillingFormParser {
                     params += "months" to periodMonths.toString()
                 }
                 ApiPayParamMode.CLEAN_NUMERIC,
+                ApiPayParamMode.CLEAN_DEVICE_ID_ONLY,
                 ApiPayParamMode.MULTI_ARRAY_DEVICES,
                 ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
                 ApiPayParamMode.MULTI_DEVICE_COMMA -> {
@@ -160,6 +176,22 @@ internal object BillingFormParser {
                         params += "yearly" to "1"
                         params += "is_yearly" to "1"
                     }
+                }
+                ApiPayParamMode.GATEWAY_PAYSTATION -> {
+                    params += "months" to periodMonths.toString()
+                    params += "period" to periodMonths.toString()
+                    params += "duration" to periodMonths.toString()
+                    if (isYear) {
+                        params += "years" to yearsCount
+                        params += "yearly" to "1"
+                        params += "is_yearly" to "1"
+                    }
+                    if (!serverPlanId.isNullOrBlank()) {
+                        params += "plan_id" to serverPlanId
+                    }
+                    params += "gateway" to "paystation"
+                    params += "payment_gateway" to "paystation"
+                    params += "payment_method" to "paystation"
                 }
                 ApiPayParamMode.TEXT_PERIOD -> {
                     params += "months" to periodMonths.toString()
@@ -174,12 +206,14 @@ internal object BillingFormParser {
                     }
                 }
                 ApiPayParamMode.DURATION_VALUE_TYPE -> {
+                    val effectivePlanId = serverPlanId?.takeIf { it.isNotBlank() } ?: periodMonths.toString()
                     params += "months" to periodMonths.toString()
                     params += "duration_type" to if (isYear) "years" else "months"
                     params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
-                    params += "plan_id" to periodMonths.toString()
-                    params += "plan" to periodMonths.toString()
+                    params += "plan_id" to effectivePlanId
+                    params += "plan" to effectivePlanId
                 }
+                ApiPayParamMode.FULL_COMPAT,
                 ApiPayParamMode.LEGACY_MINIMAL -> Unit
             }
         }
@@ -189,7 +223,8 @@ internal object BillingFormParser {
     internal fun buildCleanApiPaymentJson(
         apiHash: String,
         vehicles: List<FleetVehicle>,
-        periodMonths: Int?
+        periodMonths: Int?,
+        gateway: String? = null
     ): String {
         fun esc(s: String): String = s
             .replace("\\", "\\\\")
@@ -219,6 +254,12 @@ internal object BillingFormParser {
                 fields += "\"years\":${(periodMonths / 12).coerceAtLeast(1)}"
                 fields += "\"yearly\":1"
             }
+        }
+        if (!gateway.isNullOrBlank()) {
+            val cleanGw = esc(gateway.trim())
+            fields += "\"gateway\":\"$cleanGw\""
+            fields += "\"payment_gateway\":\"$cleanGw\""
+            fields += "\"payment_method\":\"$cleanGw\""
         }
         return fields.joinToString(prefix = "{", postfix = "}", separator = ",")
     }

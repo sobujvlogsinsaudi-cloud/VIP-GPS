@@ -1997,5 +1997,69 @@ class ExampleUnitTest {
         assertTrue(jsonMultiYear.contains("\"device_ids\":[101,102]"))
         assertTrue(jsonMultiYear.contains("\"months\":12"))
         assertTrue(jsonMultiYear.contains("\"yearly\":1"))
+
+        val fullCompatMonth = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.FULL_COMPAT,
+            includePostArrayAliases = true
+        )
+        assertTrue(fullCompatMonth.contains("duration_months" to "1"))
+        assertTrue(fullCompatMonth.contains("billing_cycle" to "monthly"))
+
+        val gatewayPaystation = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION,
+            serverPlanId = "plan_5"
+        )
+        assertTrue(gatewayPaystation.contains("gateway" to "paystation"))
+        assertTrue(gatewayPaystation.contains("payment_gateway" to "paystation"))
+        assertTrue(gatewayPaystation.contains("plan_id" to "plan_5"))
+
+        val noImeiSingle = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.CLEAN_DEVICE_ID_ONLY
+        )
+        assertTrue(noImeiSingle.contains("device_id" to "458"))
+        assertFalse(noImeiSingle.any { it.first == "imei" })
+    }
+
+    @Test
+    fun `isActionableBillingHtml rejects portal map shell and objects redirects while accepting billing forms`() {
+        val apiClient = GpswoxApiClient()
+        val base = "https://moveongps.com"
+        val mapShellHtml = """
+            <html><body>
+              <div id="map"></div>
+              <a href="#objects">Objects</a><a href="#events">Events</a><a href="#history">History</a>
+            </body></html>
+        """.trimIndent()
+        assertFalse(apiClient.isActionableBillingHtml(mapShellHtml, base))
+
+        val jsRedirectToObjects = """
+            <html><body><script>window.location.href = '/objects';</script></body></html>
+        """.trimIndent()
+        assertFalse(apiClient.isActionableBillingHtml(jsRedirectToObjects, base))
+
+        val realBillingHtml = """
+            <html><body>
+              <form action="/payments/checkout" method="POST">
+                <input type="hidden" name="gateway" value="paystation">
+                <button type="submit">Pay with Global Track Security</button>
+              </form>
+            </body></html>
+        """.trimIndent()
+        assertTrue(apiClient.isActionableBillingHtml(realBillingHtml, base))
+        assertNull(
+            GpswoxApiClient.normalizePaymentUrl(
+                "<script>window.location.href='https://api.paystation.com.bd/checkout/DBILL-702';</script>",
+                base
+            )
+        )
     }
 }
