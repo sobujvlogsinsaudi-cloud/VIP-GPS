@@ -2170,5 +2170,80 @@ class ExampleUnitTest {
         assertEquals(1, multiSelectSubs.size)
         assertEquals(25, multiSelectSubs.first().fields.count { it.first == "vehicles" })
     }
+
+    @Test
+    fun `yearly explicit mode, hidden 1-month form overrides, preceding radio labels, and appendPaymentParams preserve 1-year duration`() {
+        val single = listOf(testVehicle(id = 462L, name = "01339905052"))
+        val yearlyParams = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT,
+            serverPlanId = "plan_1y_2"
+        )
+        assertTrue(yearlyParams.contains("device_id" to "462"))
+        assertTrue(yearlyParams.contains("months" to "12"))
+        assertTrue(yearlyParams.contains("duration_months" to "12"))
+        assertTrue(yearlyParams.contains("period" to "12"))
+        assertTrue(yearlyParams.contains("years" to "1"))
+        assertTrue(yearlyParams.contains("yearly" to "1"))
+        assertTrue(yearlyParams.contains("is_yearly" to "1"))
+        assertTrue(yearlyParams.contains("duration" to "year"))
+        assertTrue(yearlyParams.contains("duration_type" to "years"))
+        assertTrue(yearlyParams.contains("duration_value" to "1"))
+        assertTrue(yearlyParams.contains("billing_cycle" to "yearly"))
+        assertTrue(yearlyParams.contains("plan_id" to "plan_1y_2"))
+        assertTrue(yearlyParams.contains("gateway" to "paystation"))
+
+        // Form with 1-month hidden defaults + preceding label for 1-year radio must NOT retain 1-month defaults!
+        val htmlWithHiddenDefaults = """
+            <html><body>
+              <form action="/payments/checkout" method="POST">
+                <input type="hidden" name="duration" value="month">
+                <input type="hidden" name="duration_type" value="months">
+                <input type="hidden" name="duration_value" value="1">
+                <input type="hidden" name="billing_cycle" value="monthly">
+                <input type="hidden" name="plan_id" value="1">
+                <label>1 Month (150 BDT) <input type="radio" name="plan_id" value="1" checked></label>
+                <label>1 Year Whole Year (12 Months) <input type="radio" name="plan_id" value="2"></label>
+              </form>
+            </body></html>
+        """.trimIndent()
+        val yearSubs = com.example.data.BillingFormParser.extractBillingFormSubmissions(
+            html = htmlWithHiddenDefaults,
+            pageUrl = "https://moveongps.com/payments/subscriptions",
+            baseGatewayUrl = "https://moveongps.com",
+            vehicles = single,
+            periodMonths = 12
+        )
+        assertEquals(1, yearSubs.size)
+        val f = yearSubs.first().fields
+        assertTrue(f.contains("plan_id" to "2"))
+        assertFalse(f.contains("plan_id" to "1"))
+        assertFalse(f.contains("duration" to "month"))
+        assertFalse(f.contains("duration_type" to "months"))
+        assertFalse(f.contains("billing_cycle" to "monthly"))
+        assertTrue(f.contains("duration" to "year"))
+        assertTrue(f.contains("duration_type" to "years"))
+        assertTrue(f.contains("duration_value" to "1"))
+        assertTrue(f.contains("billing_cycle" to "yearly"))
+        assertTrue(f.contains("years" to "1"))
+        assertTrue(f.contains("yearly" to "1"))
+
+        val client = GpswoxApiClient()
+        val appended = client.appendPaymentParams(
+            url = "https://moveongps.com/payments/checkout?duration=month&duration_type=months&months=1",
+            base = "https://moveongps.com",
+            vehicles = single,
+            periodMonths = 12
+        )
+        assertTrue(appended.contains("months=12"))
+        assertTrue(appended.contains("duration=year"))
+        assertTrue(appended.contains("duration_type=years"))
+        assertTrue(appended.contains("duration_value=1"))
+        assertTrue(appended.contains("billing_cycle=yearly"))
+        assertTrue(appended.contains("yearly=1"))
+    }
 }
+
 

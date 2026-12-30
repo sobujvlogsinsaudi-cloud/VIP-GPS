@@ -1032,6 +1032,28 @@ internal fun buildBillingCheckoutHelperJs(
 
       if (targetMonths > 0) {
         var wantYear = targetMonths >= 12;
+        var yearsCount = Math.max(1, Math.floor(targetMonths / 12));
+        var hiddenPeriodUpdates = {
+          months: String(targetMonths),
+          duration_months: String(targetMonths),
+          period: String(targetMonths),
+          duration: wantYear ? 'year' : 'month',
+          duration_type: wantYear ? 'years' : 'months',
+          duration_value: wantYear ? String(yearsCount) : String(targetMonths),
+          billing_cycle: wantYear ? 'yearly' : 'monthly',
+          years: wantYear ? String(yearsCount) : '0',
+          yearly: wantYear ? '1' : '0',
+          is_yearly: wantYear ? '1' : '0'
+        };
+        for (var pKey in hiddenPeriodUpdates) {
+          var hInputs = rootScope.querySelectorAll('input[type="hidden"][name="' + pKey + '"]');
+          for (var hi = 0; hi < hInputs.length; hi++) {
+            if (hInputs[hi].value !== hiddenPeriodUpdates[pKey]) {
+              hInputs[hi].value = hiddenPeriodUpdates[pKey];
+              fireEvents(hInputs[hi]);
+            }
+          }
+        }
         function optionMatches(valStr, textStr, el) {
           var v = (valStr || '').trim().toLowerCase();
           var t = (textStr || '').trim().toLowerCase();
@@ -1039,14 +1061,14 @@ internal fun buildBillingCheckoutHelperJs(
           var c = v + ' ' + t + ' ' + String(dm).toLowerCase();
           if (wantYear) {
             if (String(dm) === '12' || String(dm) === String(targetMonths)) return 100;
-            if (v === '12' || v === 'year' || v === 'yearly' || v === 'annual' || v === '1y') return 90;
-            if (/(12\s*month|1\s*year|whole\s*year|yearly|annual|১২\s*মাস|১\s*বছর|20%)/.test(c)) return 80;
+            if (v === '12' || v === 'year' || v === 'yearly' || v === 'annual' || v === '1y' || v === '1year' || v === '1_year' || v === '12m' || v === '365') return 90;
+            if (/(12\s*month|1\s*year|1year|whole\s*year|yearly|annual|১২\s*মাস|১\s*বছর|বার্ষিক|বাৎসরিক|20%)/.test(c)) return 80;
             return -1;
           } else {
-            if (/(12\s*month|year|yearly|annual|১২\s*মাস|বছর)/.test(c)) return -1;
+            if (/(12\s*month|year|yearly|annual|১২\s*মাস|বছর|বার্ষিক|বাৎসরিক)/.test(c)) return -1;
             if (String(dm) === '1') return 100;
-            if (v === '1' || v === 'month' || v === 'monthly' || v === '1m') return 90;
-            if (/(1\s*month|monthly|per\s*month|১\s*মাস)/.test(c)) return 80;
+            if (v === '1' || v === 'month' || v === 'monthly' || v === '1m' || v === '1month') return 90;
+            if (/(1\s*month|1month|monthly|per\s*month|১\s*মাস|মাসিক)/.test(c)) return 80;
             return -1;
           }
         }
@@ -1188,8 +1210,13 @@ internal fun buildBillingCheckoutHelperJs(
           var sc = 10;
           if (txt.indexOf('global track security') !== -1 || txt.indexOf('paystation') !== -1) sc += 150;
           if (txt.indexOf('payments/checkout') !== -1 || txt.indexOf('checkout') !== -1) sc += 100;
-          if (targetMonths >= 12 && (txt.indexOf('12') !== -1 || txt.indexOf('year') !== -1 || txt.indexOf('annual') !== -1)) sc += 60;
-          if (targetMonths === 1 && (txt.indexOf('1 month') !== -1 || txt.indexOf('monthly') !== -1) && txt.indexOf('12') === -1) sc += 40;
+          if (targetMonths >= 12) {
+            if (/(12|year|annual|১\s*বছর|১২\s*মাস|বার্ষিক)/.test(txt)) sc += 80;
+            else if (/(1\s*month|monthly|১\s*মাস|মাসিক)/.test(txt)) sc -= 120;
+          } else if (targetMonths === 1) {
+            if (/(1\s*month|monthly|১\s*মাস|মাসিক)/.test(txt) && !/(12|year|annual|বছর)/.test(txt)) sc += 60;
+            else if (/(12\s*month|1\s*year|yearly|annual|১\s*বছর|১২\s*মাস)/.test(txt)) sc -= 120;
+          }
           if (sc > bestActionScore) { bestActionScore = sc; bestAction = act; }
         }
         if (bestAction && bestActionScore >= 100) {

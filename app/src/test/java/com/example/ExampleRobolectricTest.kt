@@ -1423,7 +1423,102 @@ class ExampleRobolectricTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `1-year pay bill discovers yearly plan_id and sends yearly parameters on round 1 so server does not charge 1-month amount`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/get_user_data") { exchange ->
+                // Returns account default rate (150 BDT/month) WITHOUT plans array
+                val json = """{"status":1,"user":{"email":"u@test.com","plan":{"id":1,"title":"1 Month","price":150}}}""".toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, json.size.toLong())
+                exchange.responseBody.use { it.write(json) }
+            }
+            server.createContext("/api/get_device_plans") { exchange ->
+                val json = """
+                    {
+                      "status": 1,
+                      "items": [
+                        {"id": 11, "title": "1 Month Monthly", "duration_type": "months", "duration_value": 1, "price": 150},
+                        {"id": 22, "title": "1 Year Annual", "duration_type": "years", "duration_value": 1, "price": 1500}
+                      ]
+                    }
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, json.size.toLong())
+                exchange.responseBody.use { it.write(json) }
+            }
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val decoded = java.net.URLDecoder.decode("$query&$body", "UTF-8")
+                // Simulate real GPSWOX bug: if only months=12 is sent WITHOUT plan_id=22 / duration_type=years / yearly=1, server defaults to 150 BDT!
+                val isTrueYearlyRequest = decoded.contains("plan_id=22") &&
+                    decoded.contains("duration_type=years") &&
+                    decoded.contains("duration_value=1") &&
+                    decoded.contains("yearly=1")
+                val checkoutUrl = if (isTrueYearlyRequest) {
+                    "https://api.paystation.com.bd/checkout/DBILL-YEARLY-1500BDT"
+                } else {
+                    "https://api.paystation.com.bd/checkout/DBILL-MONTHLY-150BDT"
+                }
+                val bytes = """{"status":1,"payment_url":"$checkoutUrl"}""".toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+
+            val vehicle = com.example.data.FleetVehicle(
+                id = 462L,
+                name = "01339905052",
+                imei = "353612098765432",
+                plateNumber = "DM-462",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true
+            )
+
+            val apiClient = com.example.data.GpswoxApiClient()
+            // Even when fetchBillingRatesResult returns 150 from get_user_data, it must ALSO discover plan_id=22 for 1y
+            val rates = apiClient.fetchBillingRatesResult(base, "hash_plan_test", listOf(vehicle))
+            assertEquals(150.0, rates.accountDefaultRate ?: -1.0, 0.01)
+
+            // 1 Year MUST NOT hit MINIMAL_MONTHS 150 BDT invoice; it must resolve 1500 BDT yearly invoice on Round 1!
+            val yearlyOutcome = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_plan_test",
+                vehicles = listOf(vehicle),
+                periodMonths = 12
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-YEARLY-1500BDT", yearlyOutcome.url)
+
+            // 1 Month MUST resolve 150 BDT monthly invoice
+            val monthlyOutcome = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_plan_test",
+                vehicles = listOf(vehicle),
+                periodMonths = 1
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-MONTHLY-150BDT", monthlyOutcome.url)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
+
 
 
 

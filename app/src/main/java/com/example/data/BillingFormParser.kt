@@ -83,6 +83,7 @@ internal object BillingFormParser {
 
     internal enum class ApiPayParamMode {
         MINIMAL_MONTHS,
+        YEARLY_EXPLICIT,
         CLEAN_NUMERIC,
         TEXT_PERIOD,
         DURATION_VALUE_TYPE,
@@ -100,7 +101,8 @@ internal object BillingFormParser {
     internal fun buildCompactWebPaymentParams(
         apiHash: String,
         vehicles: List<FleetVehicle>,
-        periodMonths: Int?
+        periodMonths: Int?,
+        serverPlanId: String? = null
     ): List<Pair<String, String>> {
         val params = mutableListOf<Pair<String, String>>()
         if (apiHash.isNotBlank()) {
@@ -117,10 +119,23 @@ internal object BillingFormParser {
             params += "device_ids" to cleanVehicles.joinToString(",") { it.id.toString() }
         }
         if (periodMonths != null && periodMonths > 0) {
+            val isYear = periodMonths >= 12
+            val yearsCount = (periodMonths / 12).coerceAtLeast(1).toString()
             params += "months" to periodMonths.toString()
             params += "period" to periodMonths.toString()
             params += "duration_months" to periodMonths.toString()
-            params += "billing_cycle" to if (periodMonths >= 12) "yearly" else "monthly"
+            params += "duration_type" to if (isYear) "years" else "months"
+            params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+            params += "duration" to if (isYear) "year" else "month"
+            params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+            if (isYear) {
+                params += "years" to yearsCount
+                params += "yearly" to "1"
+                params += "is_yearly" to "1"
+            }
+            if (!serverPlanId.isNullOrBlank()) {
+                params += "plan_id" to serverPlanId
+            }
         }
         return params
     }
@@ -164,7 +179,8 @@ internal object BillingFormParser {
                         cleanVehicles.forEach { v -> params += "device_ids[]" to v.id.toString() }
                     }
                     ApiPayParamMode.MULTI_ARRAY_DEVICES,
-                    ApiPayParamMode.MULTI_DEVICES_PAYSTATION -> {
+                    ApiPayParamMode.MULTI_DEVICES_PAYSTATION,
+                    ApiPayParamMode.YEARLY_EXPLICIT -> {
                         // Pure GPSWOX `devices[]` array
                         cleanVehicles.forEach { v -> params += "devices[]" to v.id.toString() }
                     }
@@ -198,6 +214,25 @@ internal object BillingFormParser {
                 ApiPayParamMode.MINIMAL_MONTHS -> {
                     params += "months" to periodMonths.toString()
                 }
+                ApiPayParamMode.YEARLY_EXPLICIT -> {
+                    params += "months" to periodMonths.toString()
+                    params += "duration_months" to periodMonths.toString()
+                    params += "period" to periodMonths.toString()
+                    params += "years" to if (isYear) yearsCount else "0"
+                    params += "yearly" to if (isYear) "1" else "0"
+                    params += "is_yearly" to if (isYear) "1" else "0"
+                    params += "duration" to if (isYear) "year" else "month"
+                    params += "duration_type" to if (isYear) "years" else "months"
+                    params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+                    params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+                    params += "plan" to (serverPlanId?.takeIf { it.isNotBlank() } ?: if (isYear) "yearly" else "monthly")
+                    if (!serverPlanId.isNullOrBlank()) {
+                        params += "plan_id" to serverPlanId
+                    }
+                    params += "gateway" to "paystation"
+                    params += "payment_gateway" to "paystation"
+                    params += "payment_method" to "paystation"
+                }
                 ApiPayParamMode.CLEAN_NUMERIC,
                 ApiPayParamMode.CLEAN_DEVICE_ID_ONLY,
                 ApiPayParamMode.MULTI_ARRAY_DEVICES,
@@ -218,6 +253,10 @@ internal object BillingFormParser {
                     params += "months" to periodMonths.toString()
                     params += "period" to periodMonths.toString()
                     params += "duration" to periodMonths.toString()
+                    params += "duration_months" to periodMonths.toString()
+                    params += "duration_type" to if (isYear) "years" else "months"
+                    params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+                    params += "billing_cycle" to if (isYear) "yearly" else "monthly"
                     if (isYear) {
                         params += "years" to yearsCount
                         params += "yearly" to "1"
@@ -306,7 +345,8 @@ internal object BillingFormParser {
         pageUrl: String,
         baseGatewayUrl: String,
         vehicles: List<FleetVehicle>,
-        periodMonths: Int?
+        periodMonths: Int?,
+        serverPlanId: String? = null
     ): List<BillingFormSubmission> {
         if (html.isBlank()) return emptyList()
         val csrfMeta = META_CSRF_REGEX.find(html)?.groupValues?.getOrNull(1)
@@ -379,12 +419,20 @@ internal object BillingFormParser {
             var matchedPlanField = false
             var matchedDeviceField = false
             var explicitMonthsFieldName: String? = null
+            var hasExplicitPlanSelectOrRadio = false
+            val deferredHiddenPlanFields = mutableListOf<Pair<String, String>>()
 
             // 1. Collect hidden & default inputs
             val radioGroups = linkedMapOf<String, MutableList<RadioOption>>()
             val deviceCheckboxNames = linkedSetOf<String>()
+            val overriddenPeriodFieldNames = setOf(
+                "months", "period", "duration_months", "duration",
+                "duration_type", "duration_value", "years", "yearly",
+                "is_yearly", "billing_cycle"
+            )
 
-            for (inputMatch in INPUT_REGEX.findAll(body)) {
+            val allInputs = INPUT_REGEX.findAll(body).toList()
+            for ((inputIdx, inputMatch) in allInputs.withIndex()) {
                 val iAttrs = inputMatch.groupValues[1]
                 val name = extractAttr(iAttrs, "name")?.trim().takeIf { !it.isNullOrBlank() } ?: continue
                 val type = extractAttr(iAttrs, "type")?.trim()?.lowercase(Locale.US) ?: "text"
@@ -397,13 +445,37 @@ internal object BillingFormParser {
                     fields += name to value
                     continue
                 }
-                if (lowerName in setOf("months", "period", "duration_months")) {
-                    explicitMonthsFieldName = name
+                if (periodMonths != null && periodMonths > 0 && lowerName in overriddenPeriodFieldNames) {
+                    if (lowerName in setOf("months", "period", "duration_months")) {
+                        explicitMonthsFieldName = name
+                    }
+                    // Strip server's default 1-month hidden values so step 5 injects the chosen period cleanly
+                    continue
+                }
+                if (periodMonths != null && periodMonths > 0 && (lowerName == "plan_id" || lowerName == "plan") && type == "hidden") {
+                    deferredHiddenPlanFields += name to value
                     continue
                 }
                 if (type == "radio") {
-                    val tailEnd = (inputMatch.range.last + 220).coerceAtMost(body.length)
-                    val labelSnippet = stripHtml(body.substring(inputMatch.range.first, tailEnd))
+                    val prevInputEnd = allInputs.getOrNull(inputIdx - 1)?.let { it.range.last + 1 } ?: 0
+                    val nextInputStart = allInputs.getOrNull(inputIdx + 1)?.range?.first ?: body.length
+                    val beforeWindow = body.substring(maxOf(prevInputEnd, inputMatch.range.first - 160), inputMatch.range.first)
+                    val afterWindow = body.substring(inputMatch.range.last + 1, minOf(nextInputStart, inputMatch.range.last + 220))
+                    val lastOpenLabel = beforeWindow.lastIndexOf("<label", ignoreCase = true)
+                    val lastCloseLabel = beforeWindow.lastIndexOf("</label", ignoreCase = true)
+                    val nextCloseLabel = afterWindow.indexOf("</label", ignoreCase = true)
+                    val labelSnippet = if (lastOpenLabel >= 0 && lastOpenLabel > lastCloseLabel && nextCloseLabel >= 0) {
+                        stripHtml(beforeWindow.substring(lastOpenLabel) + afterWindow.substring(0, nextCloseLabel))
+                    } else {
+                        val trailingUntilNextTag = stripHtml(
+                            afterWindow.substringBefore("<label").substringBefore("</label")
+                        )
+                        if (trailingUntilNextTag.isNotBlank()) {
+                            trailingUntilNextTag
+                        } else {
+                            stripHtml(beforeWindow + afterWindow)
+                        }
+                    }
                     radioGroups.getOrPut(name) { mutableListOf() }
                         .add(RadioOption(value = value, attrs = iAttrs, label = labelSnippet))
                     continue
@@ -468,6 +540,7 @@ internal object BillingFormParser {
                     if (best != null) {
                         fields += name to best.value
                         matchedPlanField = true
+                        if (lowerName.contains("plan")) hasExplicitPlanSelectOrRadio = true
                     }
                 } else if (isGatewaySelect && options.isNotEmpty()) {
                     val bestGw = pickBestGatewayOption(options)
@@ -505,6 +578,7 @@ internal object BillingFormParser {
                     if (best != null) {
                         fields += radioName to best.value
                         matchedPlanField = true
+                        if (lowerName.contains("plan")) hasExplicitPlanSelectOrRadio = true
                     }
                 } else if (isGatewayRadio && options.isNotEmpty()) {
                     val bestGw = pickBestGatewayOption(options)
@@ -548,19 +622,50 @@ internal object BillingFormParser {
                 }
             }
 
-            // 5. Populate requested billing period
+            // 5. Populate requested billing period & discovered plan_id
             if (periodMonths != null && periodMonths > 0) {
+                val isYear = periodMonths >= 12
+                val yearsCount = (periodMonths / 12).coerceAtLeast(1).toString()
+                if (!hasExplicitPlanSelectOrRadio) {
+                    if (!serverPlanId.isNullOrBlank()) {
+                        fields += "plan_id" to serverPlanId
+                    } else {
+                        deferredHiddenPlanFields.forEach { (k, v) ->
+                            if (fields.none { it.first.equals(k, ignoreCase = true) }) {
+                                fields += k to v
+                            }
+                        }
+                    }
+                }
                 if (explicitMonthsFieldName != null) {
                     fields += explicitMonthsFieldName to periodMonths.toString()
                 } else if (!matchedPlanField) {
                     fields += "months" to periodMonths.toString()
                 }
-                if (periodMonths >= 12) {
-                    if (fields.none { it.first.equals("duration", ignoreCase = true) }) {
-                        fields += "duration" to "year"
+                if (fields.none { it.first.equals("months", ignoreCase = true) }) {
+                    fields += "months" to periodMonths.toString()
+                }
+                if (fields.none { it.first.equals("duration_months", ignoreCase = true) }) {
+                    fields += "duration_months" to periodMonths.toString()
+                }
+                if (fields.none { it.first.equals("duration", ignoreCase = true) }) {
+                    fields += "duration" to if (isYear) "year" else "month"
+                }
+                if (fields.none { it.first.equals("duration_type", ignoreCase = true) }) {
+                    fields += "duration_type" to if (isYear) "years" else "months"
+                }
+                if (fields.none { it.first.equals("duration_value", ignoreCase = true) }) {
+                    fields += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+                }
+                if (fields.none { it.first.equals("billing_cycle", ignoreCase = true) }) {
+                    fields += "billing_cycle" to if (isYear) "yearly" else "monthly"
+                }
+                if (isYear) {
+                    if (fields.none { it.first.equals("years", ignoreCase = true) }) {
+                        fields += "years" to yearsCount
                     }
-                    if (fields.none { it.first.equals("months", ignoreCase = true) }) {
-                        fields += "months" to periodMonths.toString()
+                    if (fields.none { it.first.equals("yearly", ignoreCase = true) }) {
+                        fields += "yearly" to "1"
                     }
                 }
             }
@@ -602,32 +707,37 @@ internal object BillingFormParser {
 
             if (wantYear) {
                 if (dataMonths == 12 || dataMonths == periodMonths) s += 140
-                if (valLower in setOf("12", "year", "yearly", "annual", "1y", "12m", "365")) s += 120
+                if (valLower in setOf("12", "year", "yearly", "annual", "1y", "1year", "1_year", "year_1", "12m", "12months", "12_months", "365")) s += 120
                 if (combined.contains("12 month") || combined.contains("12 months") ||
-                    combined.contains("1 year") || combined.contains("whole year") ||
+                    combined.contains("1 year") || combined.contains("1year") ||
+                    combined.contains("whole year") ||
                     combined.contains("yearly") || combined.contains("annual") ||
-                    combined.contains("১২ মাস") || combined.contains("১ বছর") ||
+                    combined.contains("১২ মাস") || combined.contains("১২মাস") ||
+                    combined.contains("১ বছর") || combined.contains("১বছর") ||
+                    combined.contains("বার্ষিক") || combined.contains("বাৎসরিক") ||
                     combined.contains("20% off") || combined.contains("20%")
                 ) {
                     s += 100
                 } else if (Regex("""\b12\b""").containsMatchIn(combined)) {
                     s += 75
                 }
-                if (valLower == "1" || combined.contains("1 month") || combined.contains("monthly") || combined.contains("১ মাস")) {
-                    if (!combined.contains("12")) s -= 60
+                if (valLower == "1" || combined.contains("1 month") || combined.contains("monthly") || combined.contains("১ মাস") || combined.contains("মাসিক")) {
+                    if (!combined.contains("12") && !combined.contains("year") && !combined.contains("বছর")) s -= 60
                 }
             } else {
                 if (dataMonths == periodMonths || dataMonths == 1) s += 140
-                if (valLower in setOf("1", "month", "monthly", "1m", "30")) s += 120
-                if ((combined.contains("1 month") || combined.contains("monthly") ||
-                        combined.contains("per month") || combined.contains("১ মাস") ||
-                        combined.contains("current bill")) && !combined.contains("12") && !combined.contains("year")
+                if (valLower in setOf("1", "month", "monthly", "1m", "1month", "1_month", "30")) s += 120
+                if ((combined.contains("1 month") || combined.contains("1month") || combined.contains("monthly") ||
+                        combined.contains("per month") || combined.contains("১ মাস") || combined.contains("১মাস") ||
+                        combined.contains("মাসিক") || combined.contains("current bill")) &&
+                    !combined.contains("12") && !combined.contains("year") && !combined.contains("বছর")
                 ) {
                     s += 100
                 }
-                if (valLower in setOf("12", "year", "yearly", "annual") ||
+                if (valLower in setOf("12", "year", "yearly", "annual", "1y", "1year", "365") ||
                     combined.contains("12 month") || combined.contains("year") ||
-                    combined.contains("annual") || combined.contains("বছর") || combined.contains("১২ মাস")
+                    combined.contains("annual") || combined.contains("বছর") || combined.contains("১২ মাস") ||
+                    combined.contains("বার্ষিক") || combined.contains("বাৎসরিক")
                 ) {
                     s -= 80
                 }
