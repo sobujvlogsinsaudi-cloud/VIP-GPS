@@ -91,6 +91,7 @@ internal fun PaymentCheckoutDialog(
     onRetry: (List<FleetVehicle>, Int?) -> Unit,
     onGatewayPageError: (List<FleetVehicle>, Int?, String) -> Unit,
     onMonthlyMismatchFallback: (List<FleetVehicle>, Int?, Double) -> Unit = { _, _, _ -> },
+    onOpenFallbackMonthlyUrl: (List<FleetVehicle>, Int?, String) -> Unit = { _, _, _ -> },
     onPaymentCompleted: () -> Unit,
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
@@ -276,7 +277,14 @@ internal fun PaymentCheckoutDialog(
                             isBangla = isBangla,
                             palette = palette,
                             accentColor = primaryCrimson,
+                            hasMonthlyFallbackUrl = !state.fallbackMonthlyUrl.isNullOrBlank(),
                             onRetry = { onRetry(state.vehicles, state.periodMonths) },
+                            onOpenMonthlyFallback = {
+                                val fallbackUrl = state.fallbackMonthlyUrl
+                                if (!fallbackUrl.isNullOrBlank()) {
+                                    onOpenFallbackMonthlyUrl(state.vehicles, state.periodMonths, fallbackUrl)
+                                }
+                            },
                             onClose = onDismiss
                         )
                     }
@@ -349,7 +357,9 @@ private fun UnavailableCheckoutView(
     isBangla: Boolean,
     palette: SettingsPalette,
     accentColor: Color,
+    hasMonthlyFallbackUrl: Boolean = false,
     onRetry: () -> Unit,
+    onOpenMonthlyFallback: () -> Unit = {},
     onClose: () -> Unit
 ) {
     Box(
@@ -424,6 +434,26 @@ private fun UnavailableCheckoutView(
                         fontWeight = FontWeight.Bold,
                         fontSize = 14.5.sp
                     )
+                }
+
+                if (hasMonthlyFallbackUrl) {
+                    OutlinedButton(
+                        onClick = onOpenMonthlyFallback,
+                        shape = RoundedCornerShape(14.dp),
+                        border = BorderStroke(1.dp, accentColor),
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("payment_checkout_open_monthly_fallback_button")
+                    ) {
+                        Text(
+                            text = if (isBangla) "১ মাসের বিল PayStation-এ খুলুন" else "Pay 1-Month Bill on PayStation",
+                            fontFamily = PlusJakartaSansFontFamily,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = 14.sp,
+                            color = accentColor
+                        )
+                    }
                 }
 
                 OutlinedButton(

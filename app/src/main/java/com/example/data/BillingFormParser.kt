@@ -96,7 +96,9 @@ internal object BillingFormParser {
         MULTI_SINGULAR_DEVICE_ID_ARRAY,
         CLEAN_DEVICE_ID_ONLY,
         MULTI_ARRAY_DEVICES,
+        MULTI_ARRAY_IDS,
         MULTI_CSV_DEVICE_IDS,
+        MULTI_CSV_DEVICES,
         MULTI_DEVICE_COMMA,
         LEGACY_MINIMAL
     }
@@ -200,12 +202,19 @@ internal object BillingFormParser {
                     ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY -> {
                         cleanVehicles.forEach { v -> params += "device_id[]" to v.id.toString() }
                     }
+                    ApiPayParamMode.MULTI_ARRAY_IDS -> {
+                        cleanVehicles.forEach { v -> params += "ids[]" to v.id.toString() }
+                    }
                     ApiPayParamMode.MULTI_CSV_DEVICE_IDS,
                     ApiPayParamMode.TEXT_PERIOD,
                     ApiPayParamMode.GATEWAY_PAYSTATION,
                     ApiPayParamMode.CLEAN_DEVICE_ID_ONLY -> {
                         // Pure comma-separated `device_ids` string (never mix with `device_ids[]`)
                         params += "device_ids" to idsCsv
+                    }
+                    ApiPayParamMode.MULTI_CSV_DEVICES -> {
+                        params += "devices" to idsCsv
+                        params += "device" to idsCsv
                     }
                     ApiPayParamMode.MULTI_DEVICE_COMMA -> {
                         params += "device_id" to idsCsv
@@ -230,13 +239,21 @@ internal object BillingFormParser {
                 ApiPayParamMode.YEARLY_CLEAN_MONTHS -> {
                     // Clean month-based yearly parameters without duration_value=1 or plan="yearly" overrides
                     params += "months" to periodMonths.toString()
+                    params += "month" to periodMonths.toString()
                     params += "duration_months" to periodMonths.toString()
                     params += "period" to periodMonths.toString()
+                    params += "period_months" to periodMonths.toString()
+                    params += "total_months" to periodMonths.toString()
                     params += "duration" to periodMonths.toString()
                     params += "duration_type" to "months"
                     params += "duration_value" to periodMonths.toString()
                     if (isYear) {
                         params += "billing_cycle" to "yearly"
+                        params += "type" to "yearly"
+                        params += "plan_type" to "yearly"
+                        params += "billing_type" to "yearly"
+                        params += "renewal_type" to "yearly"
+                        params += "package" to "yearly"
                         params += "yearly" to "1"
                         params += "is_yearly" to "1"
                         params += "annual" to "1"
@@ -348,7 +365,9 @@ internal object BillingFormParser {
                     }
                 }
                 ApiPayParamMode.GATEWAY_PAYSTATION,
-                ApiPayParamMode.MULTI_DEVICES_PAYSTATION -> {
+                ApiPayParamMode.MULTI_DEVICES_PAYSTATION,
+                ApiPayParamMode.MULTI_ARRAY_IDS,
+                ApiPayParamMode.MULTI_CSV_DEVICES -> {
                     params += "months" to periodMonths.toString()
                     params += "period" to periodMonths.toString()
                     params += "duration" to periodMonths.toString()

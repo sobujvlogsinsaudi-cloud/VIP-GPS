@@ -1734,6 +1734,112 @@ class ExampleRobolectricTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `excludeAttemptKeys skips blind 1-month winner and steps cleanly to next yearly parameter grammar plus multi ids array`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val decoded = java.net.URLDecoder.decode("$query&$body", "UTF-8")
+                // Simulate blind PayStation URL (no amount in JSON):
+                // - YEARLY_CLEAN_MONTHS (duration_value=12) returns blind 1M URL
+                // - YEARLY_EXPLICIT (duration=year & duration_value=1) returns blind 1M URL
+                // - YEARLY_SINGULAR_TEXT (duration_type=year & period=yearly) returns true 1Y URL
+                // - Multi-vehicle via ids[]=101&ids[]=102 returns bulk URL
+                val checkoutUrl = when {
+                    decoded.contains("ids[]=101") && decoded.contains("ids[]=102") ->
+                        "https://api.paystation.com.bd/checkout/DBILL-BULK-IDS-ARR"
+                    decoded.contains("duration_type=year") && decoded.contains("period=yearly") ->
+                        "https://api.paystation.com.bd/checkout/DBILL-TRUE-1Y-SINGULAR"
+                    decoded.contains("duration=year") && decoded.contains("duration_value=1") ->
+                        "https://api.paystation.com.bd/checkout/DBILL-BLIND-1M-EXPLICIT"
+                    else ->
+                        "https://api.paystation.com.bd/checkout/DBILL-BLIND-1M-CLEAN"
+                }
+                val bytes = """{"status":1,"payment_url":"$checkoutUrl"}""".toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+
+            fun makeVehicle(id: Long, name: String) = com.example.data.FleetVehicle(
+                id = id,
+                name = name,
+                imei = "3536120987654$id",
+                plateNumber = "DM-$id",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true,
+                monthlyBillAmount = 150.0
+            )
+
+            val v1 = makeVehicle(101L, "Car A")
+            val v2 = makeVehicle(102L, "Car B")
+            val apiClient = com.example.data.GpswoxApiClient()
+
+            // Initial call wins with YEARLY_CLEAN_MONTHS
+            val first = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_retry_loop",
+                vehicles = listOf(v1),
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-BLIND-1M-CLEAN", first.url)
+            assertTrue(first.winningAttemptKey.orEmpty().startsWith("YEARLY_CLEAN_MONTHS:"))
+
+            // Retry #1 excluding YEARLY_CLEAN_MONTHS steps cleanly to YEARLY_EXPLICIT
+            val excluded1 = setOf(first.winningAttemptKey!!, "MODE:YEARLY_CLEAN_MONTHS")
+            val second = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_retry_loop",
+                vehicles = listOf(v1),
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0,
+                excludeAttemptKeys = excluded1
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-BLIND-1M-EXPLICIT", second.url)
+            assertTrue(second.winningAttemptKey.orEmpty().startsWith("YEARLY_EXPLICIT:"))
+
+            // Retry #2 excluding both YEARLY_CLEAN_MONTHS & YEARLY_EXPLICIT hits YEARLY_SINGULAR_TEXT (1Y!)
+            val excluded2 = excluded1 + setOf(second.winningAttemptKey!!, "MODE:YEARLY_EXPLICIT")
+            val third = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_retry_loop",
+                vehicles = listOf(v1),
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0,
+                excludeAttemptKeys = excluded2
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-TRUE-1Y-SINGULAR", third.url)
+
+            // Multi-vehicle resolves via ids[] array cleanly
+            apiClient.clearPaymentUrlCache()
+            val bulkIds = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_multi_ids",
+                vehicles = listOf(v1, v2),
+                periodMonths = 1
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-BULK-IDS-ARR", bulkIds.url)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
 
 

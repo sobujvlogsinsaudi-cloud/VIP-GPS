@@ -195,12 +195,17 @@ sealed interface PaymentCheckoutState {
         val autoLoginIdentifier: String = "",
         val autoLoginPassword: String = "",
         val expectedMonthlyTotal: Double? = null,
-        val usedWebFallback: Boolean = false
+        val usedWebFallback: Boolean = false,
+        val lastWinningAttemptKey: String? = null,
+        val excludedAttemptKeys: Set<String> = emptySet(),
+        val mismatchRetryCount: Int = 0,
+        val fallbackMonthlyUrl: String? = null
     ) : PaymentCheckoutState
     data class Unavailable(
         val message: String,
         val vehicles: List<FleetVehicle>,
-        val periodMonths: Int?
+        val periodMonths: Int?,
+        val fallbackMonthlyUrl: String? = null
     ) : PaymentCheckoutState
 }
 
@@ -3529,7 +3534,10 @@ class MoveOnViewModel(
             var result = runCatching {
                 apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
             }.getOrNull()
-            if (result == null || (result.deviceRates.isEmpty() && result.accountDefaultRate == null)) {
+            if (result == null ||
+                (result.deviceRates.isEmpty() && result.accountDefaultRate == null) ||
+                !apiClient.hasCompletedYearlyPlanDiscovery(base)
+            ) {
                 withTimeoutOrNull(3500L) { webSessionDeferred.await() }
                 result = runCatching {
                     apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
@@ -3570,6 +3578,42 @@ class MoveOnViewModel(
         )
     }
 
+    fun openFallbackMonthlyCheckout(
+        vehicles: List<FleetVehicle>,
+        periodMonths: Int?,
+        fallbackUrl: String
+    ) {
+        if (fallbackUrl.isBlank()) {
+            openBillingForVehicles(vehicles, 1)
+            return
+        }
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
+        val prefs = preferences.value
+        val base = prefs.gatewayUrl.ifBlank { PRIMARY_PORTAL_URL }
+        val isBangla = prefs.appLanguage.contains("বাংলা")
+        val baseLabel = when {
+            cleanVehicles.size > 1 -> if (isBangla) {
+                "${cleanVehicles.size} টি গাড়ির পেমেন্ট"
+            } else {
+                "Payment (${cleanVehicles.size} vehicles)"
+            }
+            cleanVehicles.size == 1 -> cleanVehicles.first().name
+            else -> if (isBangla) "পেমেন্ট গেটওয়ে" else "Secure Payment"
+        }
+        val suffix = if (isBangla) " • ১ মাস" else " • 1 Month"
+        billingJob?.cancel()
+        _paymentCheckoutState.value = PaymentCheckoutState.Ready(
+            checkoutUrl = fallbackUrl,
+            label = "$baseLabel$suffix",
+            cookieBaseUrl = base,
+            vehicles = cleanVehicles,
+            periodMonths = 1,
+            autoLoginIdentifier = prefs.savedEmail.trim(),
+            autoLoginPassword = resolveSessionPassword(prefs, base),
+            usedWebFallback = true
+        )
+    }
+
     fun fallbackToPortalWebCheckoutForYearlyMismatch(
         vehicles: List<FleetVehicle>,
         periodMonths: Int?,
@@ -3587,13 +3631,23 @@ class MoveOnViewModel(
         val apiHash = session?.apiHash.orEmpty()
         val resolvedPassword = resolveSessionPassword(prefs, base)
         val expectedMonthlyTotal = currentState.expectedMonthlyTotal
+        val bestFallbackMonthlyUrl = currentState.fallbackMonthlyUrl ?: currentState.checkoutUrl
+
+        val nextExcludedKeys = buildSet {
+            addAll(currentState.excludedAttemptKeys)
+            currentState.lastWinningAttemptKey?.takeIf { it.isNotBlank() }?.let { key ->
+                add(key)
+                val modeName = key.substringBefore(':').trim()
+                if (modeName.isNotBlank()) add("MODE:$modeName")
+            }
+        }
 
         billingJob?.cancel()
         apiClient.clearResolvedPaymentCache()
         _paymentCheckoutState.value = PaymentCheckoutState.Resolving(label = currentState.label)
 
         billingJob = viewModelScope.launch {
-            withContext(Dispatchers.IO) {
+            val webSessionJob = async(Dispatchers.IO) {
                 val liveWebViewCookie = runCatching {
                     CookieManager.getInstance().getCookie(base)
                 }.getOrNull()
@@ -3610,6 +3664,83 @@ class MoveOnViewModel(
                 }.getOrDefault(false)
             }
 
+            // Phase 1: Retry untried alternative yearly api/pay_bill parameter grammars (max 3 retries)
+            if (currentState.mismatchRetryCount < 3 && nextExcludedKeys.isNotEmpty()) {
+                val retryApiOutcome = withContext(Dispatchers.IO) {
+                    runCatching {
+                        apiClient.resolveDirectApiPaymentGatewayOutcome(
+                            gatewayUrl = base,
+                            apiHash = apiHash,
+                            vehicles = cleanVehicles,
+                            periodMonths = periodMonths,
+                            expectedMonthlyTotal = expectedMonthlyTotal,
+                            excludeAttemptKeys = nextExcludedKeys
+                        )
+                    }.getOrElse { GpswoxApiClient.DirectPaymentGatewayOutcome() }
+                }
+                val retryUrl = retryApiOutcome.url
+                if (!retryUrl.isNullOrBlank() && retryUrl != currentState.checkoutUrl) {
+                    var finalRetryUrl = retryUrl
+                    var finalRetryExternal = retryApiOutcome.usedExternalGateway
+                    var finalRetryCookies: List<String> = emptyList()
+                    var blockedPath: String? = null
+                    var retryMismatch = false
+
+                    if (finalRetryExternal) {
+                        webSessionJob.cancel()
+                    } else {
+                        webSessionJob.await()
+                        when (
+                            val verified = withContext(Dispatchers.IO) {
+                                apiClient.verifyAndResolveSameHostCheckoutUrl(
+                                    gatewayUrl = base,
+                                    candidateUrl = finalRetryUrl,
+                                    vehicles = cleanVehicles,
+                                    periodMonths = periodMonths,
+                                    expectedMonthlyTotal = expectedMonthlyTotal
+                                )
+                            }
+                        ) {
+                            is GpswoxApiClient.SameHostCheckoutResolution.ResolvedUrl -> {
+                                finalRetryUrl = verified.url
+                                finalRetryExternal = verified.isExternalGateway
+                                if (!finalRetryExternal) {
+                                    finalRetryCookies = apiClient.getSessionCookieHeaders(base)
+                                }
+                            }
+                            is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
+                                blockedPath = verified.blockedPath
+                            }
+                            GpswoxApiClient.SameHostCheckoutResolution.RejectedMonthlyMismatch -> {
+                                retryMismatch = true
+                            }
+                        }
+                    }
+
+                    if (blockedPath == null && !retryMismatch && finalRetryUrl != currentState.checkoutUrl) {
+                        _paymentCheckoutState.value = PaymentCheckoutState.Ready(
+                            checkoutUrl = finalRetryUrl,
+                            label = currentState.label,
+                            sessionCookies = finalRetryCookies,
+                            cookieBaseUrl = base,
+                            vehicles = cleanVehicles,
+                            periodMonths = periodMonths,
+                            autoLoginIdentifier = prefs.savedEmail.trim(),
+                            autoLoginPassword = resolvedPassword,
+                            expectedMonthlyTotal = expectedMonthlyTotal,
+                            usedWebFallback = false,
+                            lastWinningAttemptKey = retryApiOutcome.winningAttemptKey,
+                            excludedAttemptKeys = nextExcludedKeys,
+                            mismatchRetryCount = currentState.mismatchRetryCount + 1,
+                            fallbackMonthlyUrl = bestFallbackMonthlyUrl
+                        )
+                        return@launch
+                    }
+                }
+            }
+
+            // Phase 2: Try web portal fallback (/payments/subscriptions or portal billing forms)
+            webSessionJob.await()
             val webOutcome = withContext(Dispatchers.IO) {
                 runCatching {
                     apiClient.resolvePortalWebPaymentGatewayOutcome(
@@ -3674,7 +3805,8 @@ class MoveOnViewModel(
                         autoLoginIdentifier = prefs.savedEmail.trim(),
                         autoLoginPassword = resolvedPassword,
                         expectedMonthlyTotal = expectedMonthlyTotal,
-                        usedWebFallback = true
+                        usedWebFallback = true,
+                        fallbackMonthlyUrl = bestFallbackMonthlyUrl
                     )
                     return@launch
                 }
@@ -3687,12 +3819,13 @@ class MoveOnViewModel(
             }
             _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
                 message = if (isBangla) {
-                    "আপনি ১ বছর সিলেক্ট করলেও সার্ভার থেকে PayStation-এ মাত্র ১ মাসের বিল ($formattedDetected টাকা) তৈরি হচ্ছে। দয়া করে আবার চেষ্টা করুন অথবা সার্ভারের বাৎসরিক প্ল্যান কনফিগারেশন যাচাই করুন।"
+                    "আপনি ১ বছর সিলেক্ট করলেও সার্ভার থেকে PayStation-এ মাত্র ১ মাসের বিল ($formattedDetected টাকা) তৈরি হচ্ছে। সার্ভারে বাৎসরিক প্ল্যান চালু না থাকলে নিচ থেকে ১ মাসের বিল পরিশোধ করতে পারেন।"
                 } else {
-                    "You selected 1 year, but the server generated a 1-month PayStation invoice ($formattedDetected). Please retry or verify your annual plan configuration on the server."
+                    "You selected 1 year, but the server generated a 1-month PayStation invoice ($formattedDetected). You can retry or pay the 1-month invoice below."
                 },
                 vehicles = cleanVehicles,
-                periodMonths = periodMonths
+                periodMonths = periodMonths,
+                fallbackMonthlyUrl = bestFallbackMonthlyUrl
             )
         }
     }
@@ -3863,7 +3996,11 @@ class MoveOnViewModel(
                         autoLoginIdentifier = prefs.savedEmail.trim(),
                         autoLoginPassword = resolvedPassword,
                         expectedMonthlyTotal = expectedMonthlyTotal,
-                        usedWebFallback = false
+                        usedWebFallback = false,
+                        lastWinningAttemptKey = apiOutcome.winningAttemptKey,
+                        excludedAttemptKeys = emptySet(),
+                        mismatchRetryCount = 0,
+                        fallbackMonthlyUrl = finalUrl
                     )
                     return@launch
                 }
@@ -3939,17 +4076,19 @@ class MoveOnViewModel(
                         autoLoginIdentifier = prefs.savedEmail.trim(),
                         autoLoginPassword = resolvedPassword,
                         expectedMonthlyTotal = expectedMonthlyTotal,
-                        usedWebFallback = true
+                        usedWebFallback = true,
+                        fallbackMonthlyUrl = apiOutcome.fallbackMonthlyUrl
                     )
                 } else if (webRejectedMonthlyMismatch || didDetectMonthlyMismatch) {
                     _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
                         message = if (isBangla) {
-                            "সার্ভার থেকে ১ বছরের পেমেন্ট ইনভয়েস (১২ মাস) তৈরি হয়নি — সার্ভার শুধুমাত্র ১ মাসের বিল দেখাচ্ছে। দয়া করে আবার চেষ্টা করুন বা সার্ভারের বাৎসরিক প্ল্যান যাচাই করুন।"
+                            "সার্ভার থেকে ১ বছরের পেমেন্ট ইনভয়েস (১২ মাস) তৈরি হয়নি — সার্ভার শুধুমাত্র ১ মাসের বিল দেখাচ্ছে। সার্ভারে বাৎসরিক প্ল্যান চালু না থাকলে নিচ থেকে ১ মাসের বিল পরিশোধ করতে পারেন।"
                         } else {
-                            "The server did not generate a 1-year (12 months) invoice and returned a 1-month bill instead. Please retry or check your annual plan on the server."
+                            "The server did not generate a 1-year (12 months) invoice and returned a 1-month bill instead. You can retry or pay the 1-month invoice below."
                         },
                         vehicles = cleanVehicles,
-                        periodMonths = periodMonths
+                        periodMonths = periodMonths,
+                        fallbackMonthlyUrl = apiOutcome.fallbackMonthlyUrl
                     )
                 } else {
                     _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
@@ -3962,9 +4101,9 @@ class MoveOnViewModel(
                 val serverErr = webOutcome.serverError?.takeIf { it.isNotBlank() }
                 val message = when {
                     didDetectMonthlyMismatch -> if (isBangla) {
-                        "সার্ভার থেকে ১ বছরের পেমেন্ট ইনভয়েস (১২ মাস) তৈরি হয়নি — সার্ভার শুধুমাত্র ১ মাসের বিল দেখাচ্ছে। দয়া করে আবার চেষ্টা করুন বা সার্ভারের বাৎসরিক প্ল্যান যাচাই করুন।"
+                        "সার্ভার থেকে ১ বছরের পেমেন্ট ইনভয়েস (১২ মাস) তৈরি হয়নি — সার্ভার শুধুমাত্র ১ মাসের বিল দেখাচ্ছে। সার্ভারে বাৎসরিক প্ল্যান চালু না থাকলে নিচ থেকে ১ মাসের বিল পরিশোধ করতে পারেন।"
                     } else {
-                        "The server did not generate a 1-year (12 months) invoice and returned a 1-month bill instead. Please retry or check your annual plan on the server."
+                        "The server did not generate a 1-year (12 months) invoice and returned a 1-month bill instead. You can retry or pay the 1-month invoice below."
                     }
                     serverErr != null && cleanVehicles.size > 1 -> if (isBangla) {
                         "সার্ভারের পেমেন্ট API একসাথে ${cleanVehicles.size} টি গাড়ির জন্য গেটওয়ে লিংক দেয়নি (সার্ভার বার্তা: $serverErr)।"
@@ -3979,7 +4118,8 @@ class MoveOnViewModel(
                 _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
                     message = message,
                     vehicles = cleanVehicles,
-                    periodMonths = periodMonths
+                    periodMonths = periodMonths,
+                    fallbackMonthlyUrl = if (didDetectMonthlyMismatch) apiOutcome.fallbackMonthlyUrl else null
                 )
             }
         }

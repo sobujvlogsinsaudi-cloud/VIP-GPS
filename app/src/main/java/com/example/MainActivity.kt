@@ -1414,6 +1414,7 @@ private fun FleetOverlaysHost(
             onRetry = viewModel::retryPaymentCheckout,
             onGatewayPageError = viewModel::markPaymentCheckoutGatewayError,
             onMonthlyMismatchFallback = viewModel::fallbackToPortalWebCheckoutForYearlyMismatch,
+            onOpenFallbackMonthlyUrl = viewModel::openFallbackMonthlyCheckout,
             onPaymentCompleted = {
                 viewModel.refreshFleet()
                 viewModel.showMessage(

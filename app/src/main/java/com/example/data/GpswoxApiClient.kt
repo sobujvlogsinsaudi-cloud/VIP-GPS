@@ -133,7 +133,9 @@ class GpswoxApiClient {
         val mode: BillingFormParser.ApiPayParamMode,
         val isPost: Boolean,
         val useJsonBody: Boolean = false
-    )
+    ) {
+        fun key(): String = "${mode.name}:${if (isPost) "POST" else "GET"}:$useJsonBody"
+    }
 
     data class DirectPaymentGatewayOutcome(
         val url: String? = null,
@@ -142,7 +144,8 @@ class GpswoxApiClient {
         val payBillEndpointAvailable: Boolean = false,
         val abortFallback: Boolean = false,
         val monthlyMismatchDetected: Boolean = false,
-        val fallbackMonthlyUrl: String? = null
+        val fallbackMonthlyUrl: String? = null,
+        val winningAttemptKey: String? = null
     )
 
     sealed interface SameHostCheckoutResolution {
@@ -248,6 +251,13 @@ class GpswoxApiClient {
         val isYearly = (periodMonths ?: 1) >= 12
         val key = "$baseHost|${if (vehicleCount > 1) "multi" else "single"}|${if (isYearly) "1y" else "1m"}"
         return resolvedPayBillStrategyByHost.containsKey(key)
+    }
+
+    fun hasCompletedYearlyPlanDiscovery(gatewayUrl: String): Boolean {
+        val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
+        val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: return true
+        return discoveredPlanIdsByHost.containsKey("$baseHost|1y") ||
+            planDiscoveryAttemptedAtByHost.containsKey(baseHost)
     }
 
     fun hasFreshVerifiedWebSession(gatewayUrl: String): Boolean {
@@ -7300,7 +7310,8 @@ class GpswoxApiClient {
         apiHash: String,
         vehicles: List<FleetVehicle>,
         periodMonths: Int? = null,
-        expectedMonthlyTotal: Double? = null
+        expectedMonthlyTotal: Double? = null,
+        excludeAttemptKeys: Set<String> = emptySet()
     ): DirectPaymentGatewayOutcome = withContext(Dispatchers.IO) {
         val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
@@ -7309,7 +7320,7 @@ class GpswoxApiClient {
         val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
 
         // Only short-circuit immediately if the device already carries an external payment gateway URL.
-        if (cleanVehicles.size == 1 && (periodMonths == null || periodMonths <= 1)) {
+        if (excludeAttemptKeys.isEmpty() && cleanVehicles.size == 1 && (periodMonths == null || periodMonths <= 1)) {
             normalizePaymentUrl(primaryVehicle?.paymentUrl, base)?.let { direct ->
                 if (isExternalGatewayUrl(direct, base)) {
                     return@withContext DirectPaymentGatewayOutcome(url = direct, usedExternalGateway = true)
@@ -7319,12 +7330,14 @@ class GpswoxApiClient {
 
         val cacheKey = "$base|${if (idsCsv.isBlank()) "all" else idsCsv}|${periodMonths ?: 0}"
         val now = System.currentTimeMillis()
-        paymentUrlCache[cacheKey]?.let { (ts, cachedUrl) ->
-            if (now - ts < 180_000L) {
-                return@withContext DirectPaymentGatewayOutcome(
-                    url = cachedUrl,
-                    usedExternalGateway = isExternalGatewayUrl(cachedUrl, base)
-                )
+        if (excludeAttemptKeys.isEmpty()) {
+            paymentUrlCache[cacheKey]?.let { (ts, cachedUrl) ->
+                if (now - ts < 180_000L) {
+                    return@withContext DirectPaymentGatewayOutcome(
+                        url = cachedUrl,
+                        usedExternalGateway = isExternalGatewayUrl(cachedUrl, base)
+                    )
+                }
             }
         }
 
@@ -7342,10 +7355,10 @@ class GpswoxApiClient {
         val apiPayClient = client.newBuilder()
             .dispatcher(fastBillingDispatcher)
             .cookieJar(sessionCookieJar)
-            .connectTimeout(3, TimeUnit.SECONDS)
-            .readTimeout(8, TimeUnit.SECONDS)
-            .writeTimeout(5, TimeUnit.SECONDS)
-            .callTimeout(10, TimeUnit.SECONDS)
+            .connectTimeout(2500, TimeUnit.MILLISECONDS)
+            .readTimeout(5000, TimeUnit.MILLISECONDS)
+            .writeTimeout(4000, TimeUnit.MILLISECONDS)
+            .callTimeout(6000, TimeUnit.MILLISECONDS)
             .followRedirects(false)
             .followSslRedirects(false)
             .build()
@@ -7369,7 +7382,7 @@ class GpswoxApiClient {
                 lower.contains("hash=")
         }
 
-        fun finalizeUrlOutcome(resolved: String): DirectPaymentGatewayOutcome {
+        fun finalizeUrlOutcome(resolved: String, winningAttempt: ApiPayAttempt? = null): DirectPaymentGatewayOutcome {
             val finalized = if (isExternalGatewayUrl(resolved, base) || hasExistingTokenOrPlanParams(resolved)) {
                 resolved
             } else {
@@ -7380,23 +7393,29 @@ class GpswoxApiClient {
             return DirectPaymentGatewayOutcome(
                 url = finalized,
                 usedExternalGateway = isExternalGatewayUrl(finalized, base),
-                payBillEndpointAvailable = payBillResponded.get()
+                payBillEndpointAvailable = payBillResponded.get(),
+                winningAttemptKey = winningAttempt?.key()
             )
         }
 
         val isYearly = (periodMonths ?: 1) >= 12
         val lastPlanDiscoveryAt = planDiscoveryAttemptedAtByHost[baseHost] ?: 0L
         if (isYearly && baseHost.isNotBlank() &&
+            excludeAttemptKeys.isEmpty() &&
             discoveredPlanIdsByHost["$baseHost|1y"] == null &&
             (System.currentTimeMillis() - lastPlanDiscoveryAt > 180_000L)
         ) {
-            withTimeoutOrNull(1100L) {
+            withTimeoutOrNull(450L) {
                 ensureDiscoveredPlanIdsForHost(apiPayClient, base, baseHost, apiHash, cleanVehicles)
             }
         }
         val discoveredPlanId = discoveredPlanIdsByHost["$baseHost|${if (isYearly) "1y" else "1m"}"]
         val sawMonthlyMismatch = java.util.concurrent.atomic.AtomicBoolean(false)
         val monthlyFallbackUrlRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+
+        fun ApiPayAttempt.isExcluded(): Boolean =
+            excludeAttemptKeys.isNotEmpty() &&
+                (key() in excludeAttemptKeys || "MODE:${mode.name}" in excludeAttemptKeys)
 
         fun runPayAttempt(
             attempt: ApiPayAttempt,
@@ -7417,6 +7436,8 @@ class GpswoxApiClient {
                     periodMonths = periodMonths,
                     gateway = if (attempt.mode == BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION ||
                         attempt.mode == BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION ||
+                        attempt.mode == BillingFormParser.ApiPayParamMode.MULTI_ARRAY_IDS ||
+                        attempt.mode == BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICES ||
                         attempt.mode == BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS ||
                         attempt.mode == BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS ||
                         attempt.mode == BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT ||
@@ -7494,11 +7515,11 @@ class GpswoxApiClient {
         // Phase 1: Query `api/pay_bill` using cached winning strategy first (1 RTT), then max 2 concurrent rounds
         if (!isUnsupportedApiPath(baseHost, "api/pay_bill")) {
             val strategyKey = "$baseHost|${if (cleanVehicles.size > 1) "multi" else "single"}|${if (isYearly) "1y" else "1m"}"
-            val cachedStrategy = resolvedPayBillStrategyByHost[strategyKey]
+            val cachedStrategy = resolvedPayBillStrategyByHost[strategyKey]?.takeUnless { it.isExcluded() }
             if (cachedStrategy != null) {
                 val res = runPayAttempt(cachedStrategy, coroutineContext[kotlinx.coroutines.Job])
                 if (!res.resolvedUrl.isNullOrBlank()) {
-                    return@withContext finalizeUrlOutcome(res.resolvedUrl)
+                    return@withContext finalizeUrlOutcome(res.resolvedUrl, cachedStrategy)
                 }
                 if (res.httpCode == 401 || res.httpCode == 429) {
                     return@withContext DirectPaymentGatewayOutcome(
@@ -7536,77 +7557,134 @@ class GpswoxApiClient {
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true)
                         )
                     )
+                } else if (excludeAttemptKeys.isNotEmpty()) {
+                    // Mismatch recovery mode: test one distinct untried yearly grammar per 1-RTT mini-batch
+                    listOf(
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true, useJsonBody = true)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = false)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = false)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true)
+                        )
+                    )
+                } else if (!discoveredPlanId.isNullOrBlank() && expectedMonthlyTotal == null) {
+                    listOf(
+                        // Round 1 (discovered plan_id without rate threshold): explicit plan_id + yearly metadata
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = false)
+                        ),
+                        // Round 2: clean months=12, days=365, and all remaining yearly encodings concurrently in 1 RTT
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true)
+                        ),
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false)
+                        )
+                    )
                 } else {
-                    val hasRateOrNoPlanId = (expectedMonthlyTotal != null && expectedMonthlyTotal > 0.0) ||
-                        discoveredPlanId.isNullOrBlank()
-                    if (hasRateOrNoPlanId) {
+                    listOf(
+                        // Round 1 (1 year): race pure clean months=12 / duration_value=12 cleanly (no duration_value=1 collision!)
                         listOf(
-                            // Round 1 (1 year): race clean months=12, days=365, and explicit year modes concurrently in 1 RTT
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = false)
-                            ),
-                            // Round 2 (1 year): ALL remaining yearly encodings concurrently in 1 RTT
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true, useJsonBody = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true)
-                            ),
-                            // Round 3: minimal months=12 fallback
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false)
-                            )
-                        )
-                    } else {
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = false)
+                        ),
+                        // Round 2 (1 year): ALL remaining yearly encodings concurrently in 1 RTT
                         listOf(
-                            // Round 1 (discovered plan_id without rate threshold): explicit plan_id + yearly metadata
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = false)
-                            ),
-                            // Round 2: clean months=12, days=365, and all remaining yearly encodings concurrently in 1 RTT
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true)
-                            ),
-                            listOf(
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true),
-                                ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false)
-                            )
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = false),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true, useJsonBody = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true)
+                        ),
+                        // Round 3: minimal months=12 fallback
+                        listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = false)
                         )
-                    }
+                    )
                 }
+            } else if (isYearly && excludeAttemptKeys.isNotEmpty()) {
+                // Multi-vehicle mismatch recovery: test distinct yearly encodings one grammar at a time
+                listOf(
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true, useJsonBody = true)
+                    ),
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true)
+                    ),
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true)
+                    ),
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_IDS, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICES, isPost = true)
+                    ),
+                    listOf(
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
+                        ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true)
+                    )
+                )
             } else {
                 listOf(
                     // Round 1: mutually-disjoint multi-device encodings concurrently -> resolves in 1 RTT
@@ -7614,22 +7692,26 @@ class GpswoxApiClient {
                         listOf(
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = true)
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_IDS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICES, isPost = true)
                         )
                     } else {
                         listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_DEVICES, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_SINGULAR_DEVICE_ID_ARRAY, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = true)
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_IDS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICES, isPost = true)
                         )
                     },
                     // Round 2: ALL remaining multi-vehicle & all-vehicles formats concurrently in 1 RTT
                     buildList {
                         if (isYearly) {
+                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true))
                             add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true))
                             add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = true, useJsonBody = true))
                         }
@@ -7644,8 +7726,10 @@ class GpswoxApiClient {
                         add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true))
                         add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_ARRAY_DEVICES, isPost = true))
                         add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_DEVICE_COMMA, isPost = true))
+                        add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MINIMAL_MONTHS, isPost = true))
                         if (idsCsv.length <= 2500) {
                             add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICE_IDS, isPost = false))
+                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICES, isPost = false))
                             add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = false))
                             if (isYearly) {
                                 add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS, isPost = false))
@@ -7660,7 +7744,7 @@ class GpswoxApiClient {
             }
 
             for (rawBatch in batches) {
-                val filteredBatch = rawBatch.filterNot { it == cachedStrategy }
+                val filteredBatch = rawBatch.filterNot { it == cachedStrategy || it.isExcluded() }
                 if (filteredBatch.isEmpty()) continue
                 val hit = racePayAttemptBatch(filteredBatch)
                 if (hit != null) {
@@ -7668,7 +7752,7 @@ class GpswoxApiClient {
                     if (!res.resolvedUrl.isNullOrBlank()) {
                         resolvedPayBillStrategyByHost[strategyKey] = winningAttempt
                         PerformanceUtils.enforceMapCapacity(resolvedPayBillStrategyByHost, 40)
-                        return@withContext finalizeUrlOutcome(res.resolvedUrl)
+                        return@withContext finalizeUrlOutcome(res.resolvedUrl, winningAttempt)
                     }
                     if (res.httpCode == 401 || res.httpCode == 429) {
                         return@withContext DirectPaymentGatewayOutcome(
@@ -8416,11 +8500,13 @@ class GpswoxApiClient {
             deviceRates = collected.toMap(),
             accountDefaultRate = accountDefaultRate
         ).also { result ->
-            // Never cache empty rates so authenticated web-session retry can populate rates & yearly plan_id
-            if (result.deviceRates.isNotEmpty() ||
-                result.accountDefaultRate != null ||
-                (baseHost.isNotBlank() && discoveredPlanIdsByHost["$baseHost|1y"] != null)
-            ) {
+            // Only cache once rates are populated AND either yearly plan discovery ran (cookie or found)
+            val planDiscoveryDone = baseHost.isBlank() ||
+                discoveredPlanIdsByHost["$baseHost|1y"] != null ||
+                hasLaravelCookie ||
+                isWebCookie ||
+                planDiscoveryAttemptedAtByHost.containsKey(baseHost)
+            if (planDiscoveryDone && (result.deviceRates.isNotEmpty() || result.accountDefaultRate != null)) {
                 billingRatesCache[rateCacheKey] = System.currentTimeMillis() to result
                 PerformanceUtils.enforceMapCapacity(billingRatesCache, 24)
             }
@@ -8903,9 +8989,14 @@ class GpswoxApiClient {
         if (hasGatewayMention) return true
 
         val hasBillingForm = Regex(
-            """<form\b[^>]*action=["'][^"']*(?:checkout|payment|subscri|paystation|billing|order)[^"']*["']""",
+            """<form\b[^>]*action=["'][^"']*(?:checkout|payment|subscri|paystation|billing|order|pay)[^"']*["']""",
             RegexOption.IGNORE_CASE
-        ).containsMatchIn(html)
+        ).containsMatchIn(html) || (
+            lower.contains("<form") &&
+                !lower.contains("authentication/store") &&
+                !lower.contains("type=\"password\"") &&
+                (lower.contains("plan_id") || lower.contains("months") || lower.contains("billing_cycle") || lower.contains("renewal"))
+            )
         return hasBillingForm
     }
 

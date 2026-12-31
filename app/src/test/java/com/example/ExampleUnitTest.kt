@@ -2357,10 +2357,37 @@ class ExampleUnitTest {
             mode = com.example.data.BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS
         )
         assertTrue(cleanMonthsParams.contains("months" to "12"))
+        assertTrue(cleanMonthsParams.contains("month" to "12"))
+        assertTrue(cleanMonthsParams.contains("period_months" to "12"))
+        assertTrue(cleanMonthsParams.contains("total_months" to "12"))
         assertTrue(cleanMonthsParams.contains("duration_type" to "months"))
         assertTrue(cleanMonthsParams.contains("duration_value" to "12"))
+        assertTrue(cleanMonthsParams.contains("type" to "yearly"))
+        assertTrue(cleanMonthsParams.contains("plan_type" to "yearly"))
+        assertTrue(cleanMonthsParams.contains("billing_type" to "yearly"))
         assertFalse(cleanMonthsParams.contains("duration_value" to "1"))
         assertFalse(cleanMonthsParams.any { it.first == "plan" })
+
+        val multiPair = listOf(testVehicle(id = 101L, name = "V1"), testVehicle(id = 102L, name = "V2"))
+        val multiArrayIds = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = multiPair,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_ARRAY_IDS
+        )
+        assertEquals(2, multiArrayIds.count { it.first == "ids[]" })
+        assertTrue(multiArrayIds.contains("ids[]" to "101"))
+        assertTrue(multiArrayIds.contains("ids[]" to "102"))
+        assertTrue(multiArrayIds.contains("gateway" to "paystation"))
+
+        val multiCsvDevices = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = multiPair,
+            periodMonths = 1,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.MULTI_CSV_DEVICES
+        )
+        assertTrue(multiCsvDevices.contains("devices" to "101,102"))
+        assertTrue(multiCsvDevices.contains("device" to "101,102"))
 
         val daysAndYearsParams = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
             apiHash = "hash123",
