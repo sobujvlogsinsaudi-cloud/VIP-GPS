@@ -718,11 +718,7 @@ private fun DirectGatewayWebCheckout(
                             periodMonths = state.periodMonths
                         )
                         runCatching { view?.evaluateJavascript(helperJs, null) }
-                    } else if ((state.periodMonths ?: 1) >= 12 &&
-                        !state.usedWebFallback &&
-                        state.expectedMonthlyTotal != null &&
-                        state.expectedMonthlyTotal > 0.0
-                    ) {
+                    } else if ((state.periodMonths ?: 1) >= 12 && !state.usedWebFallback) {
                         val amountCheckJs = buildPayStationAmountCheckJs(state.expectedMonthlyTotal)
                         runCatching { view?.evaluateJavascript(amountCheckJs, null) }
                     }
@@ -1065,13 +1061,16 @@ internal fun buildBillingCheckoutHelperJs(
       if (targetMonths > 0) {
         var wantYear = targetMonths >= 12;
         var yearsCount = Math.max(1, Math.floor(targetMonths / 12));
+        var dtEl = rootScope.querySelector('input[name="duration_type"], select[name="duration_type"]');
+        var curDt = dtEl ? String(dtEl.value || '').toLowerCase() : '';
+        var keepMonthUnit = wantYear && curDt.indexOf('month') === 0;
         var hiddenPeriodUpdates = {
           months: String(targetMonths),
           duration_months: String(targetMonths),
           period: String(targetMonths),
-          duration: wantYear ? 'year' : 'month',
-          duration_type: wantYear ? 'years' : 'months',
-          duration_value: wantYear ? String(yearsCount) : String(targetMonths),
+          duration: wantYear ? (keepMonthUnit ? String(targetMonths) : 'year') : 'month',
+          duration_type: wantYear ? (keepMonthUnit ? 'months' : 'years') : 'months',
+          duration_value: wantYear ? (keepMonthUnit ? String(targetMonths) : String(yearsCount)) : String(targetMonths),
           billing_cycle: wantYear ? 'yearly' : 'monthly',
           years: wantYear ? String(yearsCount) : '0',
           yearly: wantYear ? '1' : '0',
@@ -1138,7 +1137,7 @@ internal fun buildBillingCheckoutHelperJs(
           try { bestRadio.click(); } catch (e) {}
         }
 
-        var planControls = rootScope.querySelectorAll('[data-months], [data-duration], [data-plan-id], button[data-period], a[data-period], .plan-option, .nav-link');
+        var planControls = rootScope.querySelectorAll('[data-months], [data-duration], [data-plan-id], button[data-period], a[data-period], .plan-option, .plan-card, .nav-link, [role="tab"]');
         var bestBtn = null;
         var bestBtnScore = -1;
         for (var b = 0; b < planControls.length; b++) {
@@ -1550,19 +1549,22 @@ internal fun buildPortalLoginRedirectJs(
 """.trimIndent()
 }
 
-internal fun buildPayStationAmountCheckJs(expectedMonthlyTotal: Double): String {
-    val maxMonthlyThreshold = expectedMonthlyTotal * 2.5
+internal fun buildPayStationAmountCheckJs(expectedMonthlyTotal: Double? = null): String {
+    val maxMonthlyThreshold = ((expectedMonthlyTotal ?: 0.0).coerceAtLeast(0.0)) * 2.5
     return """
 (function() {
   try {
     var threshold = $maxMonthlyThreshold;
-    if (!threshold || threshold <= 0) return;
+    var observer = null;
     function scanCheckoutAmount() {
       try {
-        if (window.__vipGpsYearlyCheckDone) return;
+        if (window.__vipGpsYearlyCheckDone) {
+          if (observer) { try { observer.disconnect(); } catch (e) {} }
+          return;
+        }
         var text = (document.body && document.body.innerText) ? document.body.innerText : '';
         if (!text || text.length < 4) return;
-        var totalRe = /(?:grand\s*total|net\s*payable|payable\s*amount|total\s*amount|total|মোট)[^\d\r\n]{0,24}(?:bdt|tk|৳|taka)?\s*([0-9][0-9,]*(?:\.[0-9]+)?)/gi;
+        var totalRe = /(?:grand\s*total|net\s*payable|payable\s*amount|total\s*amount|total|মোট)[\s\S]{0,48}(?:bdt|tk\.?|taka|৳)?\s*([0-9][0-9,]*(?:\.[0-9]+)?)/gi;
         var totalVals = [];
         var m;
         while ((m = totalRe.exec(text)) !== null) {
@@ -1573,7 +1575,7 @@ internal fun buildPayStationAmountCheckJs(expectedMonthlyTotal: Double): String 
         if (totalVals.length > 0) {
           detected = Math.max.apply(null, totalVals);
         } else {
-          var curRe = /(?:bdt|৳)\s*([0-9][0-9,]*(?:\.[0-9]+)?)|([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:bdt|৳)/gi;
+          var curRe = /(?:bdt|tk\.?|taka|৳)\s*([0-9][0-9,]*(?:\.[0-9]+)?)|([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:bdt|tk\.?|taka|৳)/gi;
           var curVals = [];
           while ((m = curRe.exec(text)) !== null) {
             var raw = m[1] || m[2] || '';
@@ -1584,17 +1586,34 @@ internal fun buildPayStationAmountCheckJs(expectedMonthlyTotal: Double): String 
             detected = Math.max.apply(null, curVals);
           }
         }
-        if (detected !== null && detected > 0) {
+        var hasMonthOnlyText = /(?:1\s*month|1month|per\s*month|monthly|১\s*মাস|মাসিক)/i.test(text) &&
+          !/(?:12\s*month|12month|1\s*year|1year|yearly|annual|১২\s*মাস|১\s*বছর|বার্ষিক|বাৎসরিক)/i.test(text);
+        var amountLooksMonthly = (threshold > 0 && detected !== null && detected > 0 && detected <= threshold);
+        var textLooksMonthly = hasMonthOnlyText && (threshold <= 0 || detected === null || detected <= threshold);
+        if (amountLooksMonthly || textLooksMonthly) {
           window.__vipGpsYearlyCheckDone = true;
-          if (detected <= threshold && window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onYearlyAmountMismatch === 'function') {
-            window.VipGpsCheckoutBridge.onYearlyAmountMismatch(detected);
+          if (observer) { try { observer.disconnect(); } catch (e) {} }
+          if (window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onYearlyAmountMismatch === 'function') {
+            window.VipGpsCheckoutBridge.onYearlyAmountMismatch(detected !== null && detected > 0 ? detected : 0);
           }
+        } else if (threshold > 0 && detected !== null && detected > threshold) {
+          window.__vipGpsYearlyCheckDone = true;
+          if (observer) { try { observer.disconnect(); } catch (e) {} }
         }
       } catch (e) {}
     }
     scanCheckoutAmount();
-    setTimeout(scanCheckoutAmount, 450);
-    setTimeout(scanCheckoutAmount, 1400);
+    if (typeof MutationObserver === 'function') {
+      var target = document.body || document.documentElement;
+      if (target) {
+        observer = new MutationObserver(function() { scanCheckoutAmount(); });
+        observer.observe(target, { childList: true, subtree: true, characterData: true });
+        setTimeout(function() { if (observer) { try { observer.disconnect(); } catch (e) {} } }, 8000);
+      }
+    }
+    [150, 500, 1100, 2000, 3200, 4500].forEach(function(ms) {
+      setTimeout(scanCheckoutAmount, ms);
+    });
   } catch (e) {}
 })();
 """.trimIndent()

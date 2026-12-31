@@ -44,6 +44,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -90,7 +91,8 @@ internal fun RenewalBillingDialog(
     onOpenServerPayment: () -> Unit,
     onDismiss: () -> Unit,
     isRefreshingFleet: Boolean = false,
-    onRefreshFleet: () -> Unit = {}
+    onRefreshFleet: () -> Unit = {},
+    onRefreshMonthlyRates: () -> Unit = {}
 ) {
     Dialog(
         onDismissRequest = onDismiss,
@@ -108,6 +110,7 @@ internal fun RenewalBillingDialog(
             isDarkTheme = isDarkTheme,
             isRefreshingFleet = isRefreshingFleet,
             onRefreshFleet = onRefreshFleet,
+            onRefreshMonthlyRates = onRefreshMonthlyRates,
             onPayVehicle = onPayVehicle,
             onPayVehicles = onPayVehicles,
             onOpenServerPayment = onOpenServerPayment,
@@ -129,9 +132,13 @@ internal fun RenewalBillingScreen(
     onOpenServerPayment: () -> Unit,
     onDismiss: () -> Unit,
     isRefreshingFleet: Boolean = false,
-    onRefreshFleet: () -> Unit = {}
+    onRefreshFleet: () -> Unit = {},
+    onRefreshMonthlyRates: () -> Unit = {}
 ) {
     BackHandler(onBack = onDismiss)
+    LaunchedEffect(Unit) {
+        onRefreshMonthlyRates()
+    }
 
     val palette = if (isDarkTheme) DarkSettingsPalette else LightSettingsPalette
     val primaryCrimson = if (isDarkTheme) Color(0xFFE0313D) else Color(0xFFC81E2B)

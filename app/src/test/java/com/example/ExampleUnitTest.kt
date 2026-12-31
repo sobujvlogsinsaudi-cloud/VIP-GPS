@@ -2348,6 +2348,42 @@ class ExampleUnitTest {
         )
         assertTrue(appendedWithPlan.contains("plan_id=hidden_1y_77"))
         assertTrue(appendedWithPlan.contains("device_plan_id=hidden_1y_77"))
+
+        // Clean month-based & days-based yearly modes must NOT emit duration_value=1
+        val cleanMonthsParams = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.YEARLY_CLEAN_MONTHS
+        )
+        assertTrue(cleanMonthsParams.contains("months" to "12"))
+        assertTrue(cleanMonthsParams.contains("duration_type" to "months"))
+        assertTrue(cleanMonthsParams.contains("duration_value" to "12"))
+        assertFalse(cleanMonthsParams.contains("duration_value" to "1"))
+        assertFalse(cleanMonthsParams.any { it.first == "plan" })
+
+        val daysAndYearsParams = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.YEARLY_DAYS_AND_YEARS
+        )
+        assertTrue(daysAndYearsParams.contains("days" to "365"))
+        assertTrue(daysAndYearsParams.contains("years" to "1"))
+        assertTrue(daysAndYearsParams.contains("yearly" to "1"))
+
+        assertEquals(
+            150.0,
+            client.extractAmountHintFromCheckoutBody(
+                "<html><body><div>Payable Amount</div><div>Tk. 150.00</div></body></html>"
+            ) ?: -1.0,
+            0.01
+        )
+        val guardNoRate = com.example.ui.screens.buildPayStationAmountCheckJs(null)
+        assertTrue(guardNoRate.contains("var threshold = 0.0;"))
+        assertTrue(guardNoRate.contains("MutationObserver"))
+        assertTrue(guardNoRate.contains("hasMonthOnlyText"))
+        assertTrue(guardNoRate.contains("[\\s\\S]{0,48}"))
     }
 }
 

@@ -83,6 +83,8 @@ internal object BillingFormParser {
 
     internal enum class ApiPayParamMode {
         MINIMAL_MONTHS,
+        YEARLY_CLEAN_MONTHS,
+        YEARLY_DAYS_AND_YEARS,
         YEARLY_EXPLICIT,
         YEARLY_SINGULAR_TEXT,
         CLEAN_NUMERIC,
@@ -181,6 +183,7 @@ internal object BillingFormParser {
             cleanVehicles.size > 1 -> {
                 when (mode) {
                     ApiPayParamMode.MINIMAL_MONTHS,
+                    ApiPayParamMode.YEARLY_DAYS_AND_YEARS,
                     ApiPayParamMode.CLEAN_NUMERIC,
                     ApiPayParamMode.DURATION_VALUE_TYPE -> {
                         // Pure PHP array `device_ids[]` (never mix with scalar `device_ids`)
@@ -188,6 +191,7 @@ internal object BillingFormParser {
                     }
                     ApiPayParamMode.MULTI_ARRAY_DEVICES,
                     ApiPayParamMode.MULTI_DEVICES_PAYSTATION,
+                    ApiPayParamMode.YEARLY_CLEAN_MONTHS,
                     ApiPayParamMode.YEARLY_EXPLICIT,
                     ApiPayParamMode.YEARLY_SINGULAR_TEXT -> {
                         // Pure GPSWOX `devices[]` array
@@ -222,6 +226,48 @@ internal object BillingFormParser {
             when (mode) {
                 ApiPayParamMode.MINIMAL_MONTHS -> {
                     params += "months" to periodMonths.toString()
+                }
+                ApiPayParamMode.YEARLY_CLEAN_MONTHS -> {
+                    // Clean month-based yearly parameters without duration_value=1 or plan="yearly" overrides
+                    params += "months" to periodMonths.toString()
+                    params += "duration_months" to periodMonths.toString()
+                    params += "period" to periodMonths.toString()
+                    params += "duration" to periodMonths.toString()
+                    params += "duration_type" to "months"
+                    params += "duration_value" to periodMonths.toString()
+                    if (isYear) {
+                        params += "billing_cycle" to "yearly"
+                        params += "yearly" to "1"
+                        params += "is_yearly" to "1"
+                        params += "annual" to "1"
+                    }
+                    if (!serverPlanId.isNullOrBlank()) {
+                        params += "plan_id" to serverPlanId
+                        params += "device_plan_id" to serverPlanId
+                        params += "billing_plan_id" to serverPlanId
+                        params += "plan" to serverPlanId
+                    }
+                    params += "gateway" to "paystation"
+                    params += "payment_gateway" to "paystation"
+                }
+                ApiPayParamMode.YEARLY_DAYS_AND_YEARS -> {
+                    val daysCount = (periodMonths * 30).coerceAtLeast(if (isYear) 365 else 30)
+                    params += "months" to periodMonths.toString()
+                    params += "period" to periodMonths.toString()
+                    params += "days" to (if (isYear) "365" else daysCount.toString())
+                    if (isYear) {
+                        params += "years" to yearsCount
+                        params += "yearly" to "1"
+                        params += "is_yearly" to "1"
+                        params += "billing_cycle" to "yearly"
+                    }
+                    if (!serverPlanId.isNullOrBlank()) {
+                        params += "plan_id" to serverPlanId
+                        params += "device_plan_id" to serverPlanId
+                        params += "billing_plan_id" to serverPlanId
+                    }
+                    params += "gateway" to "paystation"
+                    params += "payment_gateway" to "paystation"
                 }
                 ApiPayParamMode.YEARLY_EXPLICIT -> {
                     params += "months" to periodMonths.toString()
@@ -405,6 +451,7 @@ internal object BillingFormParser {
             if (periodMonths >= 12) {
                 val yearsCount = (periodMonths / 12).coerceAtLeast(1)
                 fields += "\"years\":$yearsCount"
+                fields += "\"days\":365"
                 fields += "\"yearly\":1"
                 fields += "\"is_yearly\":1"
                 fields += "\"duration_type\":\"years\""

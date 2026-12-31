@@ -73,6 +73,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.awaitClose
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -228,6 +229,7 @@ class MoveOnViewModel(
     private var voiceToggleJob: Job? = null
     private var syncPrefsToCloudJob: Job? = null
     private var billingJob: Job? = null
+    private var inFlightRatesJob: Job? = null
     @Volatile
     private var sessionPasswordInMemory: String? = null
     @Volatile
@@ -3504,12 +3506,13 @@ class MoveOnViewModel(
         val base = prefs.gatewayUrl.ifBlank { PRIMARY_PORTAL_URL }
         val session = _sessionMode.value as? AppSessionMode.Authenticated ?: return
         if (session.apiHash.isBlank()) return
+        if (inFlightRatesJob?.isActive == true) return
         val resolvedPassword = resolveSessionPassword(prefs, base)
-        viewModelScope.launch {
-            launch {
+        inFlightRatesJob = viewModelScope.launch {
+            launch(Dispatchers.IO) {
                 runCatching { apiClient.prewarmGatewayConnection(base) }
             }
-            launch {
+            val webSessionDeferred = async(Dispatchers.IO) {
                 runCatching {
                     val liveCookie = runCatching { CookieManager.getInstance().getCookie(base) }.getOrNull()
                     if (!liveCookie.isNullOrBlank()) {
@@ -3521,20 +3524,13 @@ class MoveOnViewModel(
                         password = resolvedPassword,
                         apiHash = session.apiHash
                     )
-                }
+                }.getOrDefault(false)
             }
             var result = runCatching {
                 apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
             }.getOrNull()
             if (result == null || (result.deviceRates.isEmpty() && result.accountDefaultRate == null)) {
-                runCatching {
-                    apiClient.ensureWebSession(
-                        gatewayUrl = base,
-                        identifier = prefs.savedEmail,
-                        password = resolvedPassword,
-                        apiHash = session.apiHash
-                    )
-                }
+                withTimeoutOrNull(3500L) { webSessionDeferred.await() }
                 result = runCatching {
                     apiClient.fetchBillingRatesResult(base, session.apiHash, _vehicles.value)
                 }.getOrNull()
@@ -3623,7 +3619,8 @@ class MoveOnViewModel(
                         periodMonths = periodMonths,
                         priorServerError = null,
                         allowPortalShellFallback = true,
-                        expectedMonthlyTotal = expectedMonthlyTotal
+                        expectedMonthlyTotal = expectedMonthlyTotal,
+                        skipDirectCheckoutWhenYearlyMismatch = true
                     )
                 }.getOrElse {
                     GpswoxApiClient.DirectPaymentGatewayOutcome()
@@ -3749,25 +3746,33 @@ class MoveOnViewModel(
         val label = "$baseLabel$periodSuffix"
 
         val resolvedPassword = resolveSessionPassword(prefs, base)
-        val ratesMap = _deviceMonthlyRates.value
-        val defaultRate = _defaultMonthlyRate.value
-        val resolvedRates = cleanVehicles.mapNotNull { v ->
-            ratesMap[v.id]?.takeIf { it > 0.0 }
-                ?: v.monthlyBillAmount?.takeIf { it > 0.0 }
-                ?: defaultRate?.takeIf { it > 0.0 }
+        fun computeExpectedMonthlyTotal(): Double? {
+            val ratesMap = _deviceMonthlyRates.value
+            val defaultRate = _defaultMonthlyRate.value
+            val resolvedRates = cleanVehicles.mapNotNull { v ->
+                ratesMap[v.id]?.takeIf { it > 0.0 }
+                    ?: v.monthlyBillAmount?.takeIf { it > 0.0 }
+                    ?: defaultRate?.takeIf { it > 0.0 }
+            }
+            return when {
+                cleanVehicles.isNotEmpty() && resolvedRates.size == cleanVehicles.size -> resolvedRates.sum()
+                cleanVehicles.isNotEmpty() && resolvedRates.isNotEmpty() -> resolvedRates.average() * cleanVehicles.size
+                defaultRate != null && defaultRate > 0.0 && cleanVehicles.isNotEmpty() -> defaultRate * cleanVehicles.size
+                defaultRate != null && defaultRate > 0.0 -> defaultRate
+                else -> null
+            }
         }
-        val expectedMonthlyTotal: Double? = when {
-            cleanVehicles.isNotEmpty() && resolvedRates.size == cleanVehicles.size -> resolvedRates.sum()
-            defaultRate != null && defaultRate > 0.0 && cleanVehicles.isNotEmpty() -> defaultRate * cleanVehicles.size
-            defaultRate != null && defaultRate > 0.0 -> defaultRate
-            else -> null
-        }
+        var expectedMonthlyTotal: Double? = computeExpectedMonthlyTotal()
 
         _selectedVehicleDetail.value = null
         billingJob?.cancel()
         _paymentCheckoutState.value = PaymentCheckoutState.Resolving(label = label)
 
         billingJob = viewModelScope.launch {
+            if ((periodMonths ?: 1) >= 12 && expectedMonthlyTotal == null && inFlightRatesJob?.isActive == true) {
+                withTimeoutOrNull(750L) { inFlightRatesJob?.join() }
+                expectedMonthlyTotal = computeExpectedMonthlyTotal()
+            }
             fun portalRedirectBlockedMessage(cleanPath: String): String {
                 val safePath = cleanPath.trim().ifBlank { "/objects" }
                 return if (isBangla) {
@@ -3879,7 +3884,8 @@ class MoveOnViewModel(
                             periodMonths = periodMonths,
                             priorServerError = if (didDetectMonthlyMismatch) null else apiOutcome.serverError,
                             allowPortalShellFallback = !apiOutcome.payBillEndpointAvailable || didDetectMonthlyMismatch,
-                            expectedMonthlyTotal = expectedMonthlyTotal
+                            expectedMonthlyTotal = expectedMonthlyTotal,
+                            skipDirectCheckoutWhenYearlyMismatch = didDetectMonthlyMismatch
                         )
                     }.getOrElse {
                         GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)

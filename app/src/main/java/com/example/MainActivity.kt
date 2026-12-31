@@ -1463,6 +1463,7 @@ private fun FleetOverlaysHost(
                 },
                 onOpenRenewalBilling = {
                     onDismissExpiredReminder(sessionReminderKey)
+                    viewModel.refreshDeviceMonthlyRates()
                     onSetShowExpiredRenewalBillingSheet(true)
                 },
                 onOpenExpiredListTab = {
@@ -1493,6 +1494,7 @@ private fun FleetOverlaysHost(
                 viewModel.refreshFleet()
                 viewModel.refreshDeviceMonthlyRates()
             },
+            onRefreshMonthlyRates = viewModel::refreshDeviceMonthlyRates,
             onPayVehicle = { vehicle, periodMonths ->
                 onSetShowExpiredRenewalBillingSheet(false)
                 viewModel.openBillingInPortal(vehicle, periodMonths)

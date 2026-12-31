@@ -1324,6 +1324,7 @@ fun BookmarksSettingsScreen(
                     onRefreshFleet()
                     onRefreshMonthlyRates()
                 },
+                onRefreshMonthlyRates = onRefreshMonthlyRates,
                 onPayVehicle = { vehicle, periodMonths ->
                     showPayBillVehiclesSheet = false
                     onPayVehicleWithPlan(vehicle, periodMonths)

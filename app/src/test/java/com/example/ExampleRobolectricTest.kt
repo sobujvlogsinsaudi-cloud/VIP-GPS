@@ -1674,6 +1674,66 @@ class ExampleRobolectricTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `multi-vehicle 1-year pay bill rejects 1-month mismatch and resolves combined yearly checkout URL`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val decoded = java.net.URLDecoder.decode("$query&$body", "UTF-8")
+                val hasBothDevices = decoded.contains("devices[]=101") && decoded.contains("devices[]=102")
+                val isCleanYearly = decoded.contains("duration_type=months") && decoded.contains("duration_value=12") && decoded.contains("months=12")
+                val json = if (hasBothDevices && isCleanYearly) {
+                    """{"status":1,"amount":"2880.00","months":12,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-MULTI-2Y"}"""
+                } else {
+                    """{"status":1,"amount":"300.00","months":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-MULTI-1M"}"""
+                }
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+
+            fun makeVehicle(id: Long, name: String) = com.example.data.FleetVehicle(
+                id = id,
+                name = name,
+                imei = "3536120987654$id",
+                plateNumber = "DM-$id",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true,
+                monthlyBillAmount = 150.0
+            )
+
+            val vehicles = listOf(makeVehicle(101L, "Car A"), makeVehicle(102L, "Car B"))
+            val apiClient = com.example.data.GpswoxApiClient()
+            val outcome = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_multi_1y",
+                vehicles = vehicles,
+                periodMonths = 12,
+                expectedMonthlyTotal = 300.0
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-MULTI-2Y", outcome.url)
+            assertTrue(outcome.usedExternalGateway)
+        } finally {
+            server.stop(0)
+        }
+    }
 }
 
 
