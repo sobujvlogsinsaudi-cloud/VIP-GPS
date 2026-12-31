@@ -90,6 +90,7 @@ internal fun PaymentCheckoutDialog(
     isDarkTheme: Boolean,
     onRetry: (List<FleetVehicle>, Int?) -> Unit,
     onGatewayPageError: (List<FleetVehicle>, Int?, String) -> Unit,
+    onMonthlyMismatchFallback: (List<FleetVehicle>, Int?, Double) -> Unit = { _, _, _ -> },
     onPaymentCompleted: () -> Unit,
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
@@ -258,6 +259,9 @@ internal fun PaymentCheckoutDialog(
                             },
                             onGatewayPageError = { reason ->
                                 onGatewayPageError(state.vehicles, state.periodMonths, reason)
+                            },
+                            onMonthlyMismatchFallback = { detectedAmount ->
+                                onMonthlyMismatchFallback(state.vehicles, state.periodMonths, detectedAmount)
                             },
                             onPaymentCompleted = onPaymentCompleted,
                             onShowMessage = onShowMessage,
@@ -456,6 +460,7 @@ private fun DirectGatewayWebCheckout(
     onWebViewReady: (WebView) -> Unit,
     onWebViewDestroyed: (WebView) -> Unit,
     onGatewayPageError: (String) -> Unit,
+    onMonthlyMismatchFallback: (Double) -> Unit,
     onPaymentCompleted: () -> Unit,
     onShowMessage: (String) -> Unit,
     onDismiss: () -> Unit
@@ -464,8 +469,11 @@ private fun DirectGatewayWebCheckout(
     var loadProgress by remember(state.checkoutUrl) { mutableIntStateOf(0) }
     var isLoading by remember(state.checkoutUrl) { mutableStateOf(true) }
     var completionNotified by remember(state.checkoutUrl) { mutableStateOf(false) }
+    var mismatchNotified by remember(state.checkoutUrl) { mutableStateOf(false) }
     var webViewAlive by remember { mutableStateOf(true) }
     val latestOnGatewayPageError by rememberUpdatedState(onGatewayPageError)
+    val latestOnMonthlyMismatchFallback by rememberUpdatedState(onMonthlyMismatchFallback)
+    val latestState by rememberUpdatedState(state)
     val latestIsBangla by rememberUpdatedState(isBangla)
 
     val webView = remember(context) {
@@ -499,8 +507,19 @@ private fun DirectGatewayWebCheckout(
                 )
             }
         }
+        bridgeHolder.onYearlyAmountMismatch = { detectedAmount ->
+            webView.post {
+                if (!webViewAlive || mismatchNotified) return@post
+                val cur = latestState
+                if ((cur.periodMonths ?: 1) >= 12 && !cur.usedWebFallback) {
+                    mismatchNotified = true
+                    latestOnMonthlyMismatchFallback(detectedAmount)
+                }
+            }
+        }
         onDispose {
             bridgeHolder.onBlocked = null
+            bridgeHolder.onYearlyAmountMismatch = null
             runCatching { webView.stopLoading() }
         }
     }
@@ -699,6 +718,13 @@ private fun DirectGatewayWebCheckout(
                             periodMonths = state.periodMonths
                         )
                         runCatching { view?.evaluateJavascript(helperJs, null) }
+                    } else if ((state.periodMonths ?: 1) >= 12 &&
+                        !state.usedWebFallback &&
+                        state.expectedMonthlyTotal != null &&
+                        state.expectedMonthlyTotal > 0.0
+                    ) {
+                        val amountCheckJs = buildPayStationAmountCheckJs(state.expectedMonthlyTotal)
+                        runCatching { view?.evaluateJavascript(amountCheckJs, null) }
                     }
                     runCatching {
                         view?.evaluateJavascript(
@@ -787,7 +813,8 @@ private fun DirectGatewayWebCheckout(
 }
 
 private class CheckoutPortalBridgeHolder(
-    @Volatile var onBlocked: ((String?) -> Unit)? = null
+    @Volatile var onBlocked: ((String?) -> Unit)? = null,
+    @Volatile var onYearlyAmountMismatch: ((Double) -> Unit)? = null
 )
 
 @SuppressLint("SetJavaScriptEnabled")
@@ -825,6 +852,11 @@ private fun createConfiguredCheckoutWebView(
                 @JavascriptInterface
                 fun onPortalShellBlocked(blockedPath: String?) {
                     bridgeHolder.onBlocked?.invoke(blockedPath)
+                }
+
+                @JavascriptInterface
+                fun onYearlyAmountMismatch(detectedAmount: Double) {
+                    bridgeHolder.onYearlyAmountMismatch?.invoke(detectedAmount)
                 }
             },
             "VipGpsCheckoutBridge"
@@ -1517,6 +1549,57 @@ internal fun buildPortalLoginRedirectJs(
 })();
 """.trimIndent()
 }
+
+internal fun buildPayStationAmountCheckJs(expectedMonthlyTotal: Double): String {
+    val maxMonthlyThreshold = expectedMonthlyTotal * 2.5
+    return """
+(function() {
+  try {
+    var threshold = $maxMonthlyThreshold;
+    if (!threshold || threshold <= 0) return;
+    function scanCheckoutAmount() {
+      try {
+        if (window.__vipGpsYearlyCheckDone) return;
+        var text = (document.body && document.body.innerText) ? document.body.innerText : '';
+        if (!text || text.length < 4) return;
+        var totalRe = /(?:grand\s*total|net\s*payable|payable\s*amount|total\s*amount|total|মোট)[^\d\r\n]{0,24}(?:bdt|tk|৳|taka)?\s*([0-9][0-9,]*(?:\.[0-9]+)?)/gi;
+        var totalVals = [];
+        var m;
+        while ((m = totalRe.exec(text)) !== null) {
+          var v = parseFloat(String(m[1]).replace(/,/g, ''));
+          if (!isNaN(v) && v >= 1) totalVals.push(v);
+        }
+        var detected = null;
+        if (totalVals.length > 0) {
+          detected = Math.max.apply(null, totalVals);
+        } else {
+          var curRe = /(?:bdt|৳)\s*([0-9][0-9,]*(?:\.[0-9]+)?)|([0-9][0-9,]*(?:\.[0-9]+)?)\s*(?:bdt|৳)/gi;
+          var curVals = [];
+          while ((m = curRe.exec(text)) !== null) {
+            var raw = m[1] || m[2] || '';
+            var cv = parseFloat(String(raw).replace(/,/g, ''));
+            if (!isNaN(cv) && cv >= 1) curVals.push(cv);
+          }
+          if (curVals.length > 0) {
+            detected = Math.max.apply(null, curVals);
+          }
+        }
+        if (detected !== null && detected > 0) {
+          window.__vipGpsYearlyCheckDone = true;
+          if (detected <= threshold && window.VipGpsCheckoutBridge && typeof window.VipGpsCheckoutBridge.onYearlyAmountMismatch === 'function') {
+            window.VipGpsCheckoutBridge.onYearlyAmountMismatch(detected);
+          }
+        }
+      } catch (e) {}
+    }
+    scanCheckoutAmount();
+    setTimeout(scanCheckoutAmount, 450);
+    setTimeout(scanCheckoutAmount, 1400);
+  } catch (e) {}
+})();
+""".trimIndent()
+}
+
 
 
 

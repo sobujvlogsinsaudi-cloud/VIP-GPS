@@ -1517,6 +1517,163 @@ class ExampleRobolectricTest {
             server.stop(0)
         }
     }
+
+    @Test
+    fun `1-year pay bill rejects HTTP 200 1-month invoice and recovers yearly invoice via singular yearly params or web fallback`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/pay_bill") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val decoded = java.net.URLDecoder.decode("$query&$body", "UTF-8")
+                // Server ignores duration_type=years and returns a 1-month 150 BDT invoice JSON unless duration_type=year & period=yearly is sent!
+                val json = if (decoded.contains("duration_type=year") && decoded.contains("period=yearly")) {
+                    """{"status":1,"amount":"1440.00","months":12,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-SINGULAR-1Y"}"""
+                } else {
+                    """{"status":1,"amount":"150.00","months":1,"payment_url":"https://api.paystation.com.bd/checkout/DBILL-WRONG-1M"}"""
+                }
+                val bytes = json.toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.start()
+
+            val vehicle = com.example.data.FleetVehicle(
+                id = 462L,
+                name = "01339905052",
+                imei = "353612098765432",
+                plateNumber = "DM-462",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true,
+                monthlyBillAmount = 150.0
+            )
+
+            val apiClient = com.example.data.GpswoxApiClient()
+            val outcome = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_mismatch_test",
+                vehicles = listOf(vehicle),
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0
+            )
+            // Must reject DBILL-WRONG-1M (BDT 150) and accept DBILL-SINGULAR-1Y (BDT 1440)
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-SINGULAR-1Y", outcome.url)
+        } finally {
+            server.stop(0)
+        }
+    }
+
+    @Test
+    fun `when api pay_bill always generates 1-month invoice, yearly flow triggers web fallback and builds PayStation SPA guard JS`() = kotlinx.coroutines.runBlocking {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        try {
+            val base = "http://127.0.0.1:${server.address.port}"
+            server.createContext("/api/pay_bill") { exchange ->
+                exchange.requestBody.readBytes()
+                val bytes = """{"status":1,"amount":"150.00","payment_url":"https://api.paystation.com.bd/checkout/DBILL-STUCK-1M"}"""
+                    .toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "application/json")
+                exchange.sendResponseHeaders(200, bytes.size.toLong())
+                exchange.responseBody.use { it.write(bytes) }
+            }
+            server.createContext("/payments/subscriptions") { exchange ->
+                val html = """
+                    <html><body>
+                      <form action="/payments/checkout" method="POST">
+                        <input type="hidden" name="gateway" value="paystation">
+                        <label><input type="radio" name="plan_id" value="1"> 1 Month</label>
+                        <label><input type="radio" name="plan_id" value="2"> 1 Year Annual</label>
+                        <button type="submit">Pay</button>
+                      </form>
+                    </body></html>
+                """.trimIndent().toByteArray(Charsets.UTF_8)
+                exchange.responseHeaders.add("Content-Type", "text/html")
+                exchange.sendResponseHeaders(200, html.size.toLong())
+                exchange.responseBody.use { it.write(html) }
+            }
+            server.createContext("/payments/checkout") { exchange ->
+                val query = exchange.requestURI.rawQuery.orEmpty()
+                val body = exchange.requestBody.readBytes().toString(Charsets.UTF_8)
+                val decoded = java.net.URLDecoder.decode("$query&$body", "UTF-8")
+                if (decoded.contains("plan_id=2") && decoded.contains("months=12")) {
+                    val bytes = """{"status":1,"amount":"1440.00","payment_url":"https://api.paystation.com.bd/checkout/DBILL-WEB-YEARLY-1440"}"""
+                        .toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                } else {
+                    val bytes = """{"status":1,"amount":"150.00","payment_url":"https://api.paystation.com.bd/checkout/DBILL-WEB-1M"}"""
+                        .toByteArray(Charsets.UTF_8)
+                    exchange.responseHeaders.add("Content-Type", "application/json")
+                    exchange.sendResponseHeaders(200, bytes.size.toLong())
+                    exchange.responseBody.use { it.write(bytes) }
+                }
+            }
+            server.start()
+
+            val vehicle = com.example.data.FleetVehicle(
+                id = 462L,
+                name = "01339905052",
+                imei = "353612098765432",
+                plateNumber = "DM-462",
+                status = com.example.data.VehicleMotionStatus.Stopped,
+                speedKmh = 0,
+                latitude = 23.8,
+                longitude = 90.4,
+                courseDegrees = 0f,
+                address = "",
+                stopDuration = "",
+                ignitionOn = false,
+                todayMileageKm = 0.0,
+                totalKm = 0.0,
+                expirationDate = "2026-01-01",
+                lastTime = "",
+                isExpired = true,
+                monthlyBillAmount = 150.0
+            )
+
+            val apiClient = com.example.data.GpswoxApiClient()
+            val apiOutcome = apiClient.resolveDirectApiPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_fallback_test",
+                vehicles = listOf(vehicle),
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0
+            )
+            assertNull(apiOutcome.url)
+            assertTrue(apiOutcome.monthlyMismatchDetected)
+
+            val webOutcome = apiClient.resolvePortalWebPaymentGatewayOutcome(
+                gatewayUrl = base,
+                apiHash = "hash_fallback_test",
+                vehicles = listOf(vehicle),
+                periodMonths = 12,
+                priorServerError = null,
+                allowPortalShellFallback = true,
+                expectedMonthlyTotal = 150.0
+            )
+            assertEquals("https://api.paystation.com.bd/checkout/DBILL-WEB-YEARLY-1440", webOutcome.url)
+
+            val spaGuardJs = com.example.ui.screens.buildPayStationAmountCheckJs(150.0)
+            assertTrue(spaGuardJs.contains("var threshold = 375.0;"))
+            assertTrue(spaGuardJs.contains("onYearlyAmountMismatch"))
+        } finally {
+            server.stop(0)
+        }
+    }
 }
 
 

@@ -192,7 +192,9 @@ sealed interface PaymentCheckoutState {
         val vehicles: List<FleetVehicle> = emptyList(),
         val periodMonths: Int? = null,
         val autoLoginIdentifier: String = "",
-        val autoLoginPassword: String = ""
+        val autoLoginPassword: String = "",
+        val expectedMonthlyTotal: Double? = null,
+        val usedWebFallback: Boolean = false
     ) : PaymentCheckoutState
     data class Unavailable(
         val message: String,
@@ -3572,6 +3574,132 @@ class MoveOnViewModel(
         )
     }
 
+    fun fallbackToPortalWebCheckoutForYearlyMismatch(
+        vehicles: List<FleetVehicle>,
+        periodMonths: Int?,
+        detectedAmount: Double
+    ) {
+        if ((periodMonths ?: 1) < 12) return
+        val currentState = _paymentCheckoutState.value as? PaymentCheckoutState.Ready ?: return
+        if (currentState.usedWebFallback) return
+
+        val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
+        val prefs = preferences.value
+        val base = prefs.gatewayUrl.ifBlank { PRIMARY_PORTAL_URL }
+        val isBangla = prefs.appLanguage.contains("বাংলা")
+        val session = _sessionMode.value as? AppSessionMode.Authenticated
+        val apiHash = session?.apiHash.orEmpty()
+        val resolvedPassword = resolveSessionPassword(prefs, base)
+        val expectedMonthlyTotal = currentState.expectedMonthlyTotal
+
+        billingJob?.cancel()
+        apiClient.clearResolvedPaymentCache()
+        _paymentCheckoutState.value = PaymentCheckoutState.Resolving(label = currentState.label)
+
+        billingJob = viewModelScope.launch {
+            withContext(Dispatchers.IO) {
+                val liveWebViewCookie = runCatching {
+                    CookieManager.getInstance().getCookie(base)
+                }.getOrNull()
+                if (!liveWebViewCookie.isNullOrBlank()) {
+                    apiClient.adoptRawCookieHeader(base, liveWebViewCookie)
+                }
+                runCatching {
+                    apiClient.ensureWebSession(
+                        gatewayUrl = base,
+                        identifier = prefs.savedEmail,
+                        password = resolvedPassword,
+                        apiHash = apiHash
+                    )
+                }.getOrDefault(false)
+            }
+
+            val webOutcome = withContext(Dispatchers.IO) {
+                runCatching {
+                    apiClient.resolvePortalWebPaymentGatewayOutcome(
+                        gatewayUrl = base,
+                        apiHash = apiHash,
+                        vehicles = cleanVehicles,
+                        periodMonths = periodMonths,
+                        priorServerError = null,
+                        allowPortalShellFallback = true,
+                        expectedMonthlyTotal = expectedMonthlyTotal
+                    )
+                }.getOrElse {
+                    GpswoxApiClient.DirectPaymentGatewayOutcome()
+                }
+            }
+
+            val webUrl = webOutcome.url
+            if (!webUrl.isNullOrBlank()) {
+                var finalWebUrl = webUrl
+                var finalWebExternal = webOutcome.usedExternalGateway
+                var finalWebCookies: List<String> = emptyList()
+                var blockedPath: String? = null
+                var webMismatch = false
+
+                if (!finalWebExternal) {
+                    when (
+                        val verified = withContext(Dispatchers.IO) {
+                            apiClient.verifyAndResolveSameHostCheckoutUrl(
+                                gatewayUrl = base,
+                                candidateUrl = finalWebUrl,
+                                vehicles = cleanVehicles,
+                                periodMonths = periodMonths,
+                                expectedMonthlyTotal = expectedMonthlyTotal
+                            )
+                        }
+                    ) {
+                        is GpswoxApiClient.SameHostCheckoutResolution.ResolvedUrl -> {
+                            finalWebUrl = verified.url
+                            finalWebExternal = verified.isExternalGateway
+                            if (!finalWebExternal) {
+                                finalWebCookies = apiClient.getSessionCookieHeaders(base)
+                            }
+                        }
+                        is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
+                            blockedPath = verified.blockedPath
+                        }
+                        GpswoxApiClient.SameHostCheckoutResolution.RejectedMonthlyMismatch -> {
+                            webMismatch = true
+                        }
+                    }
+                }
+
+                if (blockedPath == null && !webMismatch) {
+                    _paymentCheckoutState.value = PaymentCheckoutState.Ready(
+                        checkoutUrl = finalWebUrl,
+                        label = currentState.label,
+                        sessionCookies = finalWebCookies,
+                        cookieBaseUrl = base,
+                        vehicles = cleanVehicles,
+                        periodMonths = periodMonths,
+                        autoLoginIdentifier = prefs.savedEmail.trim(),
+                        autoLoginPassword = resolvedPassword,
+                        expectedMonthlyTotal = expectedMonthlyTotal,
+                        usedWebFallback = true
+                    )
+                    return@launch
+                }
+            }
+
+            val formattedDetected = if (detectedAmount % 1.0 == 0.0) {
+                detectedAmount.toLong().toString()
+            } else {
+                String.format(Locale.US, "%.2f", detectedAmount)
+            }
+            _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
+                message = if (isBangla) {
+                    "আপনি ১ বছর সিলেক্ট করলেও সার্ভার থেকে PayStation-এ মাত্র ১ মাসের বিল ($formattedDetected টাকা) তৈরি হচ্ছে। দয়া করে আবার চেষ্টা করুন অথবা সার্ভারের বাৎসরিক প্ল্যান কনফিগারেশন যাচাই করুন।"
+                } else {
+                    "You selected 1 year, but the server generated a 1-month PayStation invoice ($formattedDetected). Please retry or verify your annual plan configuration on the server."
+                },
+                vehicles = cleanVehicles,
+                periodMonths = periodMonths
+            )
+        }
+    }
+
     fun openPayBillPlanSheet(vehicle: FleetVehicle) {
         _selectedVehicleDetail.value = null
         _payBillPlanVehicle.value = vehicle
@@ -3621,6 +3749,19 @@ class MoveOnViewModel(
         val label = "$baseLabel$periodSuffix"
 
         val resolvedPassword = resolveSessionPassword(prefs, base)
+        val ratesMap = _deviceMonthlyRates.value
+        val defaultRate = _defaultMonthlyRate.value
+        val resolvedRates = cleanVehicles.mapNotNull { v ->
+            ratesMap[v.id]?.takeIf { it > 0.0 }
+                ?: v.monthlyBillAmount?.takeIf { it > 0.0 }
+                ?: defaultRate?.takeIf { it > 0.0 }
+        }
+        val expectedMonthlyTotal: Double? = when {
+            cleanVehicles.isNotEmpty() && resolvedRates.size == cleanVehicles.size -> resolvedRates.sum()
+            defaultRate != null && defaultRate > 0.0 && cleanVehicles.isNotEmpty() -> defaultRate * cleanVehicles.size
+            defaultRate != null && defaultRate > 0.0 -> defaultRate
+            else -> null
+        }
 
         _selectedVehicleDetail.value = null
         billingJob?.cancel()
@@ -3659,7 +3800,8 @@ class MoveOnViewModel(
                     gatewayUrl = base,
                     apiHash = apiHash,
                     vehicles = cleanVehicles,
-                    periodMonths = periodMonths
+                    periodMonths = periodMonths,
+                    expectedMonthlyTotal = expectedMonthlyTotal
                 )
             }.getOrElse {
                 GpswoxApiClient.DirectPaymentGatewayOutcome()
@@ -3667,6 +3809,7 @@ class MoveOnViewModel(
 
             val apiUrl = apiOutcome.url
             var apiBlockedPath: String? = null
+            var apiRejectedMonthlyMismatch = false
             if (!apiUrl.isNullOrBlank()) {
                 var finalUrl: String = apiUrl
                 var finalExternal = apiOutcome.usedExternalGateway
@@ -3683,7 +3826,8 @@ class MoveOnViewModel(
                                 gatewayUrl = base,
                                 candidateUrl = finalUrl,
                                 vehicles = cleanVehicles,
-                                periodMonths = periodMonths
+                                periodMonths = periodMonths,
+                                expectedMonthlyTotal = expectedMonthlyTotal
                             )
                         ) {
                             is GpswoxApiClient.SameHostCheckoutResolution.ResolvedUrl -> {
@@ -3696,11 +3840,14 @@ class MoveOnViewModel(
                             is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
                                 apiBlockedPath = verified.blockedPath
                             }
+                            GpswoxApiClient.SameHostCheckoutResolution.RejectedMonthlyMismatch -> {
+                                apiRejectedMonthlyMismatch = true
+                            }
                         }
                     }
                 }
 
-                if (apiBlockedPath == null) {
+                if (apiBlockedPath == null && !apiRejectedMonthlyMismatch) {
                     _paymentCheckoutState.value = PaymentCheckoutState.Ready(
                         checkoutUrl = finalUrl,
                         label = label,
@@ -3709,12 +3856,15 @@ class MoveOnViewModel(
                         vehicles = cleanVehicles,
                         periodMonths = periodMonths,
                         autoLoginIdentifier = prefs.savedEmail.trim(),
-                        autoLoginPassword = resolvedPassword
+                        autoLoginPassword = resolvedPassword,
+                        expectedMonthlyTotal = expectedMonthlyTotal,
+                        usedWebFallback = false
                     )
                     return@launch
                 }
             }
 
+            val didDetectMonthlyMismatch = apiOutcome.monthlyMismatchDetected || apiRejectedMonthlyMismatch
             val webOutcome = if (apiOutcome.abortFallback) {
                 webSessionJob.cancel()
                 GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)
@@ -3727,8 +3877,9 @@ class MoveOnViewModel(
                             apiHash = apiHash,
                             vehicles = cleanVehicles,
                             periodMonths = periodMonths,
-                            priorServerError = apiOutcome.serverError,
-                            allowPortalShellFallback = !apiOutcome.payBillEndpointAvailable
+                            priorServerError = if (didDetectMonthlyMismatch) null else apiOutcome.serverError,
+                            allowPortalShellFallback = !apiOutcome.payBillEndpointAvailable || didDetectMonthlyMismatch,
+                            expectedMonthlyTotal = expectedMonthlyTotal
                         )
                     }.getOrElse {
                         GpswoxApiClient.DirectPaymentGatewayOutcome(serverError = apiOutcome.serverError)
@@ -3742,6 +3893,7 @@ class MoveOnViewModel(
                 var finalWebExternal = webOutcome.usedExternalGateway
                 var finalWebCookies: List<String> = emptyList()
                 var webBlockedPath: String? = null
+                var webRejectedMonthlyMismatch = false
 
                 if (!finalWebExternal) {
                     val verified = withContext(Dispatchers.IO) {
@@ -3749,7 +3901,8 @@ class MoveOnViewModel(
                             gatewayUrl = base,
                             candidateUrl = finalWebUrl,
                             vehicles = cleanVehicles,
-                            periodMonths = periodMonths
+                            periodMonths = periodMonths,
+                            expectedMonthlyTotal = expectedMonthlyTotal
                         )
                     }
                     when (verified) {
@@ -3763,10 +3916,13 @@ class MoveOnViewModel(
                         is GpswoxApiClient.SameHostCheckoutResolution.BlockedPortalShell -> {
                             webBlockedPath = verified.blockedPath
                         }
+                        GpswoxApiClient.SameHostCheckoutResolution.RejectedMonthlyMismatch -> {
+                            webRejectedMonthlyMismatch = true
+                        }
                     }
                 }
 
-                if (webBlockedPath == null) {
+                if (webBlockedPath == null && !webRejectedMonthlyMismatch) {
                     _paymentCheckoutState.value = PaymentCheckoutState.Ready(
                         checkoutUrl = finalWebUrl,
                         label = label,
@@ -3775,11 +3931,23 @@ class MoveOnViewModel(
                         vehicles = cleanVehicles,
                         periodMonths = periodMonths,
                         autoLoginIdentifier = prefs.savedEmail.trim(),
-                        autoLoginPassword = resolvedPassword
+                        autoLoginPassword = resolvedPassword,
+                        expectedMonthlyTotal = expectedMonthlyTotal,
+                        usedWebFallback = true
+                    )
+                } else if (webRejectedMonthlyMismatch || didDetectMonthlyMismatch) {
+                    _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
+                        message = if (isBangla) {
+                            "সার্ভার থেকে ১ বছরের পেমেন্ট ইনভয়েস (১২ মাস) তৈরি হয়নি — সার্ভার শুধুমাত্র ১ মাসের বিল দেখাচ্ছে। দয়া করে আবার চেষ্টা করুন বা সার্ভারের বাৎসরিক প্ল্যান যাচাই করুন।"
+                        } else {
+                            "The server did not generate a 1-year (12 months) invoice and returned a 1-month bill instead. Please retry or check your annual plan on the server."
+                        },
+                        vehicles = cleanVehicles,
+                        periodMonths = periodMonths
                     )
                 } else {
                     _paymentCheckoutState.value = PaymentCheckoutState.Unavailable(
-                        message = portalRedirectBlockedMessage(webBlockedPath),
+                        message = portalRedirectBlockedMessage(webBlockedPath ?: "/objects"),
                         vehicles = cleanVehicles,
                         periodMonths = periodMonths
                     )
@@ -3787,6 +3955,11 @@ class MoveOnViewModel(
             } else {
                 val serverErr = webOutcome.serverError?.takeIf { it.isNotBlank() }
                 val message = when {
+                    didDetectMonthlyMismatch -> if (isBangla) {
+                        "সার্ভার থেকে ১ বছরের পেমেন্ট ইনভয়েস (১২ মাস) তৈরি হয়নি — সার্ভার শুধুমাত্র ১ মাসের বিল দেখাচ্ছে। দয়া করে আবার চেষ্টা করুন বা সার্ভারের বাৎসরিক প্ল্যান যাচাই করুন।"
+                    } else {
+                        "The server did not generate a 1-year (12 months) invoice and returned a 1-month bill instead. Please retry or check your annual plan on the server."
+                    }
                     serverErr != null && cleanVehicles.size > 1 -> if (isBangla) {
                         "সার্ভারের পেমেন্ট API একসাথে ${cleanVehicles.size} টি গাড়ির জন্য গেটওয়ে লিংক দেয়নি (সার্ভার বার্তা: $serverErr)।"
                     } else {

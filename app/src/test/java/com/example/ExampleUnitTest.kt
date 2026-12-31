@@ -2244,6 +2244,111 @@ class ExampleUnitTest {
         assertTrue(appended.contains("billing_cycle=yearly"))
         assertTrue(appended.contains("yearly=1"))
     }
+
+    @Test
+    fun `yearly singular mode, json plan payload, checkout amount extraction, mismatch detector, and html radio plan capture work`() {
+        val single = listOf(testVehicle(id = 462L, name = "01339905052"))
+        val singularParams = com.example.data.BillingFormParser.buildCleanApiPaymentParams(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            mode = com.example.data.BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT,
+            serverPlanId = "plan_yr_9"
+        )
+        assertTrue(singularParams.contains("period" to "yearly"))
+        assertTrue(singularParams.contains("duration_type" to "year"))
+        assertTrue(singularParams.contains("duration" to "12"))
+        assertTrue(singularParams.contains("duration_value" to "1"))
+        assertTrue(singularParams.contains("billing_cycle" to "yearly"))
+        assertTrue(singularParams.contains("plan_id" to "plan_yr_9"))
+        assertTrue(singularParams.contains("device_plan_id" to "plan_yr_9"))
+        assertTrue(singularParams.contains("billing_plan_id" to "plan_yr_9"))
+
+        val jsonStr = com.example.data.BillingFormParser.buildCleanApiPaymentJson(
+            apiHash = "hash123",
+            vehicles = single,
+            periodMonths = 12,
+            gateway = "paystation",
+            serverPlanId = "plan_yr_9"
+        )
+        assertTrue(jsonStr.contains("\"months\":12"))
+        assertTrue(jsonStr.contains("\"billing_cycle\":\"yearly\""))
+        assertTrue(jsonStr.contains("\"plan_id\":\"plan_yr_9\""))
+        assertTrue(jsonStr.contains("\"device_plan_id\":\"plan_yr_9\""))
+        assertTrue(jsonStr.contains("\"yearly\":1"))
+
+        val client = GpswoxApiClient()
+        assertEquals(
+            150.0,
+            client.extractAmountHintFromCheckoutBody(
+                """<html><body><div>Invoice DBILL-123</div><div>Gateway Fee: BDT 0.00</div><div>TOTAL: BDT 150.00</div></body></html>"""
+            ) ?: -1.0,
+            0.01
+        )
+        assertEquals(
+            1440.0,
+            client.extractAmountHintFromCheckoutBody(
+                """<html><body><div>Charge BDT 20.00</div><div>TOTAL: BDT 1,440.00</div></body></html>"""
+            ) ?: -1.0,
+            0.01
+        )
+
+        // Monthly mismatch rejection tests
+        assertTrue(
+            client.isLikelyMonthlyInvoiceMismatch(
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0,
+                detectedAmount = 150.0
+            )
+        )
+        assertTrue(
+            client.isLikelyMonthlyInvoiceMismatch(
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0,
+                detectedMonths = 1
+            )
+        )
+        assertTrue(
+            client.isLikelyMonthlyInvoiceMismatch(
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0,
+                detectedPeriodText = "monthly"
+            )
+        )
+        assertFalse(
+            client.isLikelyMonthlyInvoiceMismatch(
+                periodMonths = 12,
+                expectedMonthlyTotal = 150.0,
+                detectedAmount = 1440.0
+            )
+        )
+        assertFalse(
+            client.isLikelyMonthlyInvoiceMismatch(
+                periodMonths = 1,
+                expectedMonthlyTotal = 150.0,
+                detectedAmount = 150.0
+            )
+        )
+
+        // Extended HTML plan discovery (<input type="radio"> & <form> hidden & data-plan-id)
+        client.capturePlanIdsFromBillingHtml(
+            html = """
+                <form action="/payments/checkout">
+                  <input type="hidden" name="plan_id" value="hidden_1y_77">
+                  <span>1 Year Annual Subscription (20% Off)</span>
+                </form>
+            """.trimIndent(),
+            baseHost = "unit-plan-host.example"
+        )
+        val appendedWithPlan = client.appendPaymentParams(
+            url = "https://unit-plan-host.example/payments/checkout",
+            base = "https://unit-plan-host.example",
+            vehicles = single,
+            periodMonths = 12
+        )
+        assertTrue(appendedWithPlan.contains("plan_id=hidden_1y_77"))
+        assertTrue(appendedWithPlan.contains("device_plan_id=hidden_1y_77"))
+    }
 }
 
 

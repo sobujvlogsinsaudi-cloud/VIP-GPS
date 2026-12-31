@@ -1413,6 +1413,7 @@ private fun FleetOverlaysHost(
             isDarkTheme = isDarkTheme,
             onRetry = viewModel::retryPaymentCheckout,
             onGatewayPageError = viewModel::markPaymentCheckoutGatewayError,
+            onMonthlyMismatchFallback = viewModel::fallbackToPortalWebCheckoutForYearlyMismatch,
             onPaymentCompleted = {
                 viewModel.refreshFleet()
                 viewModel.showMessage(

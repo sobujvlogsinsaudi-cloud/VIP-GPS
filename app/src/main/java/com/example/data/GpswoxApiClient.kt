@@ -138,12 +138,15 @@ class GpswoxApiClient {
         val serverError: String? = null,
         val usedExternalGateway: Boolean = false,
         val payBillEndpointAvailable: Boolean = false,
-        val abortFallback: Boolean = false
+        val abortFallback: Boolean = false,
+        val monthlyMismatchDetected: Boolean = false,
+        val fallbackMonthlyUrl: String? = null
     )
 
     sealed interface SameHostCheckoutResolution {
         data class ResolvedUrl(val url: String, val isExternalGateway: Boolean) : SameHostCheckoutResolution
         data class BlockedPortalShell(val blockedPath: String) : SameHostCheckoutResolution
+        data object RejectedMonthlyMismatch : SameHostCheckoutResolution
     }
 
     private val sessionCookieJar = object : okhttp3.CookieJar {
@@ -6721,7 +6724,9 @@ class GpswoxApiClient {
     private data class SingleApiCallResult(
         val resolvedUrl: String? = null,
         val httpCode: Int = 0,
-        val serverMessage: String? = null
+        val serverMessage: String? = null,
+        val rejectedMonthlyMismatch: Boolean = false,
+        val rejectedMismatchUrl: String? = null
     )
 
     private inline fun <T> executeCallWithCancellation(
@@ -6780,12 +6785,15 @@ class GpswoxApiClient {
         base: String,
         vehicles: List<FleetVehicle>,
         periodMonths: Int?,
-        cancellationJob: kotlinx.coroutines.Job? = null
+        expectedMonthlyTotal: Double? = null,
+        cancellationJob: kotlinx.coroutines.Job? = null,
+        outMonthlyMismatch: java.util.concurrent.atomic.AtomicBoolean? = null
     ): String? {
         if (isNonBillingPortalUrl(candidateUrl, base)) return null
         if (isExternalGatewayUrl(candidateUrl, base)) return candidateUrl
         val httpUrl = candidateUrl.toHttpUrlOrNull() ?: return null
         val blockedPathRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val mismatchRef = java.util.concurrent.atomic.AtomicBoolean(false)
         val followed = probePaymentCandidate(
             probeClient = probeClient,
             httpUrl = httpUrl,
@@ -6794,13 +6802,210 @@ class GpswoxApiClient {
             vehicles = vehicles,
             periodMonths = periodMonths,
             formResolutionDepth = 2,
+            expectedMonthlyTotal = expectedMonthlyTotal,
             cancellationJob = cancellationJob,
-            outBlockedPath = blockedPathRef
+            outBlockedPath = blockedPathRef,
+            outMonthlyMismatch = mismatchRef
         )
         if (!followed.isNullOrBlank() && !isNonBillingPortalUrl(followed, base)) {
             return followed
         }
+        if (mismatchRef.get()) {
+            outMonthlyMismatch?.set(true)
+            return null
+        }
         return if (blockedPathRef.get() != null) null else candidateUrl
+    }
+
+    private data class InvoiceMeta(
+        val amount: Double? = null,
+        val months: Int? = null,
+        val periodText: String? = null
+    )
+
+    internal fun isLikelyMonthlyInvoiceMismatch(
+        periodMonths: Int?,
+        expectedMonthlyTotal: Double?,
+        detectedAmount: Double? = null,
+        detectedMonths: Int? = null,
+        detectedPeriodText: String? = null
+    ): Boolean {
+        if ((periodMonths ?: 1) < 12) return false
+        val lowerText = detectedPeriodText.orEmpty().lowercase(Locale.US)
+        val textMentionsYearly = lowerText.contains("12") ||
+            lowerText.contains("year") ||
+            lowerText.contains("annual") ||
+            lowerText.contains("১২") ||
+            lowerText.contains("বছর") ||
+            lowerText.contains("বার্ষিক") ||
+            lowerText.contains("বাৎসরিক")
+        if (detectedMonths != null && detectedMonths in 1..2 && !textMentionsYearly) {
+            return true
+        }
+        val textMentionsMonthlyOnly = !textMentionsYearly && (
+            lowerText.contains("1 month") ||
+                lowerText.contains("1month") ||
+                lowerText == "month" ||
+                lowerText == "monthly" ||
+                lowerText.contains("monthly") ||
+                lowerText.contains("১ মাস") ||
+                lowerText.contains("মাসিক")
+            )
+        if (textMentionsMonthlyOnly) {
+            return true
+        }
+        if (expectedMonthlyTotal != null && expectedMonthlyTotal > 0.0 &&
+            detectedAmount != null && detectedAmount > 0.0 &&
+            detectedAmount <= expectedMonthlyTotal * 2.5
+        ) {
+            return true
+        }
+        return false
+    }
+
+    private fun extractInvoiceMetadataFromJson(node: Any?): InvoiceMeta {
+        var foundAmount: Double? = null
+        var foundMonths: Int? = null
+        val textParts = mutableListOf<String>()
+
+        fun inspectObj(obj: JSONObject) {
+            if (foundAmount == null) {
+                foundAmount = firstFlexibleDouble(
+                    obj,
+                    "total_amount",
+                    "payable_amount",
+                    "payment_amount",
+                    "invoice_amount",
+                    "amount",
+                    "total",
+                    "bill_amount",
+                    "price",
+                    "fee",
+                    "subtotal"
+                )?.takeIf { it > 0.0 }
+            }
+            if (foundMonths == null) {
+                val explicitMonths = listOf("duration_months", "months", "period_months", "billing_months")
+                    .firstNotNullOfOrNull { key ->
+                        optFlexibleDouble(obj, key)?.roundToInt()?.takeIf { it > 0 }
+                    }
+                if (explicitMonths != null) {
+                    foundMonths = explicitMonths
+                } else {
+                    val durType = obj.optString("duration_type").lowercase(Locale.US)
+                    val durVal = obj.optInt("duration_value", -1)
+                    if (durType.startsWith("month") && durVal > 0) {
+                        foundMonths = durVal
+                    } else if (durType.startsWith("year") && durVal > 0) {
+                        foundMonths = durVal * 12
+                    }
+                }
+            }
+            listOf(
+                "billing_cycle",
+                "cycle",
+                "duration",
+                "duration_text",
+                "plan_name",
+                "plan_title",
+                "title",
+                "description",
+                "plan_type",
+                "period"
+            ).forEach { key ->
+                val rawVal = obj.optString(key).trim()
+                if (rawVal.isNotBlank() && !rawVal.equals("null", ignoreCase = true)) {
+                    textParts += rawVal
+                }
+            }
+        }
+
+        when (node) {
+            is JSONObject -> {
+                inspectObj(node)
+                listOf("data", "invoice", "order", "payment", "plan", "billing", "subscription").forEach { nestedKey ->
+                    node.optJSONObject(nestedKey)?.let { inspectObj(it) }
+                }
+            }
+            is JSONArray -> {
+                for (i in 0 until minOf(node.length(), 4)) {
+                    node.optJSONObject(i)?.let { inspectObj(it) }
+                }
+            }
+        }
+        return InvoiceMeta(
+            amount = foundAmount,
+            months = foundMonths,
+            periodText = textParts.takeIf { it.isNotEmpty() }?.joinToString(" ")
+        )
+    }
+
+    internal fun extractAmountHintFromCheckoutBody(rawBody: String): Double? {
+        if (rawBody.isBlank()) return null
+        val trimmed = rawBody.trim()
+        if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+            val json = extractJsonValueLenient(trimmed)
+            extractInvoiceMetadataFromJson(json).amount?.let { return it }
+        }
+        val jsonAmountRegex = Regex(
+            """"(?:total_amount|payable_amount|payment_amount|invoice_amount|amount|total)"\s*:\s*"?([0-9][0-9,]*(?:\.[0-9]+)?)"?""",
+            RegexOption.IGNORE_CASE
+        )
+        jsonAmountRegex.findAll(rawBody).forEach { m ->
+            val parsed = m.groupValues[1].replace(",", "").toDoubleOrNull()
+            if (parsed != null && parsed > 0.0) return parsed
+        }
+        val textOnly = rawBody
+            .replace(Regex("""<script\b[^>]*>.*?</script>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("""<style\b[^>]*>.*?</style>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<[^>]+>"), " ")
+            .replace("&nbsp;", " ")
+            .replace(Regex("""\s+"""), " ")
+        val currencyAmountRegex = Regex(
+            """(?:total(?:\s*amount)?\s*[:=\-]?\s*(?:bdt|tk|৳)?\s*|(?:bdt|tk|৳)\s*[:=\-]?\s*)([0-9][0-9,]*(?:\.[0-9]+)?)""",
+            RegexOption.IGNORE_CASE
+        )
+        val matches = currencyAmountRegex.findAll(textOnly)
+            .mapNotNull { it.groupValues[1].replace(",", "").toDoubleOrNull()?.takeIf { v -> v > 0.0 } }
+            .toList()
+        return matches.maxOrNull()
+    }
+
+    private fun inspectExternalCheckoutMonthlyMismatch(
+        apiClient: OkHttpClient,
+        checkoutUrl: String,
+        periodMonths: Int?,
+        expectedMonthlyTotal: Double?,
+        cancellationJob: kotlinx.coroutines.Job? = null
+    ): Boolean {
+        if ((periodMonths ?: 1) < 12) return false
+        if (expectedMonthlyTotal == null || expectedMonthlyTotal <= 0.0) return false
+        val httpUrl = checkoutUrl.toHttpUrlOrNull() ?: return false
+        val inspectClient = apiClient.newBuilder()
+            .connectTimeout(2, TimeUnit.SECONDS)
+            .readTimeout(2, TimeUnit.SECONDS)
+            .callTimeout(2500, TimeUnit.MILLISECONDS)
+            .followRedirects(true)
+            .followSslRedirects(true)
+            .build()
+        return runCatching {
+            val req = Request.Builder()
+                .url(httpUrl)
+                .get()
+                .header("Accept", "text/html,application/json")
+                .build()
+            executeCallWithCancellation(inspectClient, req, cancellationJob) { resp ->
+                if (!resp.isSuccessful) return@executeCallWithCancellation false
+                val raw = resp.body?.string().orEmpty()
+                if (raw.isBlank()) return@executeCallWithCancellation false
+                val amount = extractAmountHintFromCheckoutBody(raw)
+                isLikelyMonthlyInvoiceMismatch(
+                    periodMonths = periodMonths,
+                    expectedMonthlyTotal = expectedMonthlyTotal,
+                    detectedAmount = amount
+                )
+            }
+        }.getOrDefault(false)
     }
 
     private fun callSingleApiPaymentEndpoint(
@@ -6812,6 +7017,7 @@ class GpswoxApiClient {
         vehicles: List<FleetVehicle>,
         periodMonths: Int?,
         jsonBody: String? = null,
+        expectedMonthlyTotal: Double? = null,
         cancellationJob: kotlinx.coroutines.Job? = null
     ): SingleApiCallResult {
         val urlBuilder = "$base/$path".toHttpUrlOrNull()?.newBuilder() ?: return SingleApiCallResult()
@@ -6840,6 +7046,48 @@ class GpswoxApiClient {
             .header("Accept", "application/json, text/html")
         if (body != null) reqBuilder.post(body) else reqBuilder.get()
 
+        fun validateResolvedCandidate(
+            resolved: String,
+            httpCode: Int,
+            meta: InvoiceMeta = InvoiceMeta()
+        ): SingleApiCallResult {
+            val jsonMismatch = isLikelyMonthlyInvoiceMismatch(
+                periodMonths = periodMonths,
+                expectedMonthlyTotal = expectedMonthlyTotal,
+                detectedAmount = meta.amount,
+                detectedMonths = meta.months,
+                detectedPeriodText = meta.periodText
+            )
+            if (jsonMismatch) {
+                return SingleApiCallResult(
+                    httpCode = httpCode,
+                    rejectedMonthlyMismatch = true,
+                    rejectedMismatchUrl = resolved
+                )
+            }
+            val shouldInspectRemote = (periodMonths ?: 1) >= 12 &&
+                expectedMonthlyTotal != null &&
+                expectedMonthlyTotal > 0.0 &&
+                meta.amount == null &&
+                meta.months == null &&
+                isExternalGatewayUrl(resolved, base)
+            if (shouldInspectRemote && inspectExternalCheckoutMonthlyMismatch(
+                    apiClient = apiClient,
+                    checkoutUrl = resolved,
+                    periodMonths = periodMonths,
+                    expectedMonthlyTotal = expectedMonthlyTotal,
+                    cancellationJob = cancellationJob
+                )
+            ) {
+                return SingleApiCallResult(
+                    httpCode = httpCode,
+                    rejectedMonthlyMismatch = true,
+                    rejectedMismatchUrl = resolved
+                )
+            }
+            return SingleApiCallResult(resolvedUrl = resolved, httpCode = httpCode)
+        }
+
         return runCatching {
             executeCallWithCancellation(apiClient, reqBuilder.build(), cancellationJob) { resp ->
                 val code = resp.code
@@ -6847,16 +7095,22 @@ class GpswoxApiClient {
                     val loc = resp.header("Location")
                     val normalized = normalizePaymentUrl(loc, base)
                     if (!normalized.isNullOrBlank() && !isNonBillingPortalUrl(normalized, base)) {
+                        val sameHostMismatch = java.util.concurrent.atomic.AtomicBoolean(false)
                         val resolved = resolveSameHostCandidateIfPossible(
                             probeClient = apiClient,
                             candidateUrl = normalized,
                             base = base,
                             vehicles = vehicles,
                             periodMonths = periodMonths,
-                            cancellationJob = cancellationJob
+                            expectedMonthlyTotal = expectedMonthlyTotal,
+                            cancellationJob = cancellationJob,
+                            outMonthlyMismatch = sameHostMismatch
                         )
                         if (!resolved.isNullOrBlank()) {
-                            return@runCatching SingleApiCallResult(resolvedUrl = resolved, httpCode = code)
+                            return@runCatching validateResolvedCandidate(resolved, code)
+                        }
+                        if (sameHostMismatch.get()) {
+                            return@runCatching SingleApiCallResult(httpCode = code, rejectedMonthlyMismatch = true)
                         }
                     }
                     return@runCatching SingleApiCallResult(httpCode = code)
@@ -6873,23 +7127,30 @@ class GpswoxApiClient {
                 }
                 val parsedJson = extractJsonValueLenient(raw)
                 if (parsedJson != null) {
+                    val meta = extractInvoiceMetadataFromJson(parsedJson)
                     val url = extractPaymentUrlFromJson(parsedJson, base)
                     if (!url.isNullOrBlank()) {
+                        val sameHostMismatch = java.util.concurrent.atomic.AtomicBoolean(false)
                         val resolved = resolveSameHostCandidateIfPossible(
                             probeClient = apiClient,
                             candidateUrl = url,
                             base = base,
                             vehicles = vehicles,
                             periodMonths = periodMonths,
-                            cancellationJob = cancellationJob
+                            expectedMonthlyTotal = expectedMonthlyTotal,
+                            cancellationJob = cancellationJob,
+                            outMonthlyMismatch = sameHostMismatch
                         )
                         if (!resolved.isNullOrBlank()) {
-                            return@runCatching SingleApiCallResult(resolvedUrl = resolved, httpCode = code)
+                            return@runCatching validateResolvedCandidate(resolved, code, meta)
+                        }
+                        if (sameHostMismatch.get()) {
+                            return@runCatching SingleApiCallResult(httpCode = code, rejectedMonthlyMismatch = true)
                         }
                     }
                     extractExternalGatewayFromHtml(raw, base)?.let { ext ->
                         if (!isNonBillingPortalUrl(ext, base)) {
-                            return@runCatching SingleApiCallResult(resolvedUrl = ext, httpCode = code)
+                            return@runCatching validateResolvedCandidate(ext, code, meta)
                         }
                     }
                     val embeddedHtmlSnippets = mutableListOf<String>()
@@ -6897,7 +7158,7 @@ class GpswoxApiClient {
                     for (snippet in embeddedHtmlSnippets) {
                         extractExternalGatewayFromHtml(snippet, base)?.let { ext ->
                             if (!isNonBillingPortalUrl(ext, base)) {
-                                return@runCatching SingleApiCallResult(resolvedUrl = ext, httpCode = code)
+                                return@runCatching validateResolvedCandidate(ext, code, meta)
                             }
                         }
                         val baseHostForPlan = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
@@ -6921,10 +7182,11 @@ class GpswoxApiClient {
                                 vehicles = vehicles,
                                 periodMonths = periodMonths,
                                 nextDepth = 1,
-                                allowHtmlPageFallback = false
+                                allowHtmlPageFallback = false,
+                                expectedMonthlyTotal = expectedMonthlyTotal
                             )
                             if (!submitted.isNullOrBlank() && !isNonBillingPortalUrl(submitted, base)) {
-                                return@runCatching SingleApiCallResult(resolvedUrl = submitted, httpCode = code)
+                                return@runCatching validateResolvedCandidate(submitted, code, meta)
                             }
                         }
                     }
@@ -6937,23 +7199,29 @@ class GpswoxApiClient {
                 if (raw.startsWith("http://", true) || raw.startsWith("https://", true)) {
                     val direct = normalizePaymentUrl(raw.lineSequence().firstOrNull()?.trim(), base)
                     if (!direct.isNullOrBlank() && !isNonBillingPortalUrl(direct, base)) {
+                        val sameHostMismatch = java.util.concurrent.atomic.AtomicBoolean(false)
                         val resolved = resolveSameHostCandidateIfPossible(
                             probeClient = apiClient,
                             candidateUrl = direct,
                             base = base,
                             vehicles = vehicles,
                             periodMonths = periodMonths,
-                            cancellationJob = cancellationJob
+                            expectedMonthlyTotal = expectedMonthlyTotal,
+                            cancellationJob = cancellationJob,
+                            outMonthlyMismatch = sameHostMismatch
                         )
                         if (!resolved.isNullOrBlank()) {
-                            return@runCatching SingleApiCallResult(resolvedUrl = resolved, httpCode = code)
+                            return@runCatching validateResolvedCandidate(resolved, code)
+                        }
+                        if (sameHostMismatch.get()) {
+                            return@runCatching SingleApiCallResult(httpCode = code, rejectedMonthlyMismatch = true)
                         }
                     }
                 }
                 if (resp.isSuccessful && raw.isNotBlank()) {
                     extractExternalGatewayFromHtml(raw, base)?.let { ext ->
                         if (!isNonBillingPortalUrl(ext, base)) {
-                            return@runCatching SingleApiCallResult(resolvedUrl = ext, httpCode = code)
+                            return@runCatching validateResolvedCandidate(ext, code)
                         }
                     }
                     val baseHostForPlan = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
@@ -6978,10 +7246,11 @@ class GpswoxApiClient {
                             vehicles = vehicles,
                             periodMonths = periodMonths,
                             nextDepth = 1,
-                            allowHtmlPageFallback = false
+                            allowHtmlPageFallback = false,
+                            expectedMonthlyTotal = expectedMonthlyTotal
                         )
                         if (!submitted.isNullOrBlank() && !isNonBillingPortalUrl(submitted, base)) {
-                            return@runCatching SingleApiCallResult(resolvedUrl = submitted, httpCode = code)
+                            return@runCatching validateResolvedCandidate(submitted, code)
                         }
                     }
                 }
@@ -6999,7 +7268,8 @@ class GpswoxApiClient {
         gatewayUrl: String,
         apiHash: String,
         vehicles: List<FleetVehicle>,
-        periodMonths: Int? = null
+        periodMonths: Int? = null,
+        expectedMonthlyTotal: Double? = null
     ): DirectPaymentGatewayOutcome = withContext(Dispatchers.IO) {
         val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
@@ -7088,6 +7358,8 @@ class GpswoxApiClient {
             ensureDiscoveredPlanIdsForHost(apiPayClient, base, baseHost, apiHash, cleanVehicles)
         }
         val discoveredPlanId = discoveredPlanIdsByHost["$baseHost|${if (isYearly) "1y" else "1m"}"]
+        val sawMonthlyMismatch = java.util.concurrent.atomic.AtomicBoolean(false)
+        val monthlyFallbackUrlRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
 
         fun runPayAttempt(
             attempt: ApiPayAttempt,
@@ -7108,8 +7380,10 @@ class GpswoxApiClient {
                     periodMonths = periodMonths,
                     gateway = if (attempt.mode == BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION ||
                         attempt.mode == BillingFormParser.ApiPayParamMode.MULTI_DEVICES_PAYSTATION ||
-                        attempt.mode == BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT
-                    ) "paystation" else null
+                        attempt.mode == BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT ||
+                        attempt.mode == BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT
+                    ) "paystation" else null,
+                    serverPlanId = discoveredPlanId
                 )
             } else null
 
@@ -7122,11 +7396,18 @@ class GpswoxApiClient {
                 vehicles = cleanVehicles,
                 periodMonths = periodMonths,
                 jsonBody = jsonPayload,
+                expectedMonthlyTotal = expectedMonthlyTotal,
                 cancellationJob = cancellationJob
             )
             completedCalls.incrementAndGet()
             if (!res.resolvedUrl.isNullOrBlank()) {
                 payBillResponded.set(true)
+                return res
+            }
+            if (res.rejectedMonthlyMismatch) {
+                payBillResponded.set(true)
+                sawMonthlyMismatch.set(true)
+                res.rejectedMismatchUrl?.let { monthlyFallbackUrlRef.compareAndSet(null, it) }
                 return res
             }
             if (res.httpCode != 0 && res.httpCode != 404) {
@@ -7187,7 +7468,7 @@ class GpswoxApiClient {
                         abortFallback = true
                     )
                 }
-                // Evict stale winning strategy and continue with concurrent discovery batches
+                // Evict stale winning strategy (including if it produced a 1-month mismatch!) and continue
                 resolvedPayBillStrategyByHost.remove(strategyKey, cachedStrategy)
             }
 
@@ -7218,17 +7499,19 @@ class GpswoxApiClient {
                     )
                 } else {
                     listOf(
-                        // Round 1 (1 year): MUST send complete yearly parameters + discovered plan_id so server never falls back to 1 month!
+                        // Round 1 (1 year): complete yearly parameters + discovered plan_id (POST & GET)
                         listOf(
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = false)
                         ),
-                        // Round 2 (1 year): ALL remaining yearly encodings concurrently in 1 RTT
+                        // Round 2 (1 year): ALL remaining yearly encodings (including singular/text) concurrently in 1 RTT
                         listOf(
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = false),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
-                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.TEXT_PERIOD, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true),
+                            ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.DURATION_VALUE_TYPE, isPost = false),
                             ApiPayAttempt(BillingFormParser.ApiPayParamMode.FULL_COMPAT, isPost = false),
@@ -7266,6 +7549,9 @@ class GpswoxApiClient {
                     },
                     // Round 2: ALL remaining multi-vehicle & all-vehicles formats concurrently in 1 RTT
                     buildList {
+                        if (isYearly) {
+                            add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_SINGULAR_TEXT, isPost = true))
+                        }
                         add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.YEARLY_EXPLICIT, isPost = true, useJsonBody = true))
                         add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.CLEAN_NUMERIC, isPost = true, useJsonBody = true))
                         add(ApiPayAttempt(BillingFormParser.ApiPayParamMode.GATEWAY_PAYSTATION, isPost = true, useJsonBody = true))
@@ -7325,11 +7611,17 @@ class GpswoxApiClient {
 
             // If `api/pay_bill` exists on this server (did NOT 404), do NOT waste 60/min quota probing 404s!
             if (!payBillNotFound) {
+                if (sawMonthlyMismatch.get()) {
+                    resolvedPayBillStrategyByHost.remove(strategyKey)
+                    paymentUrlCache.remove(cacheKey)
+                }
                 val effectiveErr = capturedServerError.get()
                     ?: lastNon404HttpCode.get().takeIf { it in 400..599 }?.let { "HTTP $it" }
                 return@withContext DirectPaymentGatewayOutcome(
                     serverError = effectiveErr,
-                    payBillEndpointAvailable = true
+                    payBillEndpointAvailable = true,
+                    monthlyMismatchDetected = sawMonthlyMismatch.get(),
+                    fallbackMonthlyUrl = monthlyFallbackUrlRef.get()
                 )
             }
         }
@@ -7377,10 +7669,15 @@ class GpswoxApiClient {
                     isPost = isPost,
                     vehicles = cleanVehicles,
                     periodMonths = periodMonths,
+                    expectedMonthlyTotal = expectedMonthlyTotal,
                     cancellationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
                 )
                 if (res.httpCode == 404) {
                     markUnsupportedApiPath(baseHost, path)
+                }
+                if (res.rejectedMonthlyMismatch) {
+                    sawMonthlyMismatch.set(true)
+                    res.rejectedMismatchUrl?.let { monthlyFallbackUrlRef.compareAndSet(null, it) }
                 }
                 if (!res.serverMessage.isNullOrBlank()) {
                     capturedServerError.compareAndSet(null, res.serverMessage)
@@ -7394,7 +7691,9 @@ class GpswoxApiClient {
 
         DirectPaymentGatewayOutcome(
             serverError = capturedServerError.get(),
-            payBillEndpointAvailable = false
+            payBillEndpointAvailable = payBillResponded.get(),
+            monthlyMismatchDetected = sawMonthlyMismatch.get(),
+            fallbackMonthlyUrl = monthlyFallbackUrlRef.get()
         )
     }
 
@@ -7404,7 +7703,8 @@ class GpswoxApiClient {
         vehicles: List<FleetVehicle>,
         periodMonths: Int? = null,
         priorServerError: String? = null,
-        allowPortalShellFallback: Boolean = false
+        allowPortalShellFallback: Boolean = false,
+        expectedMonthlyTotal: Double? = null
     ): DirectPaymentGatewayOutcome = withContext(Dispatchers.IO) {
         val cleanVehicles = vehicles.filter { it.id > 0L }.distinctBy { it.id }
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
@@ -7458,6 +7758,7 @@ class GpswoxApiClient {
                 acceptHtmlPage = false,
                 vehicles = cleanVehicles,
                 periodMonths = periodMonths,
+                expectedMonthlyTotal = expectedMonthlyTotal,
                 cancellationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             )
         }
@@ -7548,6 +7849,7 @@ class GpswoxApiClient {
                 postBody = probe.postBody,
                 vehicles = cleanVehicles,
                 periodMonths = periodMonths,
+                expectedMonthlyTotal = expectedMonthlyTotal,
                 cancellationJob = kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
             )
         }
@@ -7572,7 +7874,8 @@ class GpswoxApiClient {
             probeClient = probeClient,
             base = base,
             vehicles = vehicles,
-            periodMonths = periodMonths
+            periodMonths = periodMonths,
+            expectedMonthlyTotal = expectedMonthlyTotal
         )
         if (!discoveredFromPortal.isNullOrBlank()) {
             val finalized = appendPaymentParams(discoveredFromPortal, base, vehicles, periodMonths)
@@ -7628,7 +7931,8 @@ class GpswoxApiClient {
         gatewayUrl: String,
         candidateUrl: String,
         vehicles: List<FleetVehicle>,
-        periodMonths: Int? = null
+        periodMonths: Int? = null,
+        expectedMonthlyTotal: Double? = null
     ): SameHostCheckoutResolution = withContext(Dispatchers.IO) {
         val base = gatewayUrl.trim().trimEnd('/').ifBlank { PRIMARY_PORTAL_URL }
         if (isExternalGatewayUrl(candidateUrl, base)) {
@@ -7653,6 +7957,7 @@ class GpswoxApiClient {
 
         // Follow redirects/forms using authenticated web session cookies to reach PayStation directly or catch /objects trap
         val blockedPathRef = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val mismatchRef = java.util.concurrent.atomic.AtomicBoolean(false)
         val resolved = probePaymentCandidate(
             probeClient = probeClient,
             httpUrl = httpUrl,
@@ -7661,11 +7966,16 @@ class GpswoxApiClient {
             vehicles = vehicles,
             periodMonths = periodMonths,
             formResolutionDepth = 2,
-            outBlockedPath = blockedPathRef
+            expectedMonthlyTotal = expectedMonthlyTotal,
+            outBlockedPath = blockedPathRef,
+            outMonthlyMismatch = mismatchRef
         )
         if (!resolved.isNullOrBlank() && !isNonBillingPortalUrl(resolved, base)) {
             val isExt = isExternalGatewayUrl(resolved, base)
             return@withContext SameHostCheckoutResolution.ResolvedUrl(resolved, isExternalGateway = isExt)
+        }
+        if (mismatchRef.get()) {
+            return@withContext SameHostCheckoutResolution.RejectedMonthlyMismatch
         }
 
         val blockedPath = blockedPathRef.get()
@@ -7694,7 +8004,8 @@ class GpswoxApiClient {
         probeClient: OkHttpClient,
         base: String,
         vehicles: List<FleetVehicle>,
-        periodMonths: Int?
+        periodMonths: Int?,
+        expectedMonthlyTotal: Double? = null
     ): String? {
         for (portalPath in listOf("objects", "admin")) {
             val pageUrl = "$base/$portalPath"
@@ -7711,7 +8022,11 @@ class GpswoxApiClient {
             if (html.isBlank()) continue
             val external = extractExternalGatewayFromHtml(html, base)
             if (!external.isNullOrBlank() && !isNonBillingPortalUrl(external, base)) {
-                return external
+                val isMismatch = (periodMonths ?: 1) >= 12 &&
+                    expectedMonthlyTotal != null &&
+                    expectedMonthlyTotal > 0.0 &&
+                    inspectExternalCheckoutMonthlyMismatch(probeClient, external, periodMonths, expectedMonthlyTotal)
+                if (!isMismatch) return external
             }
             val candidateLink = extractBestPortalCheckoutLinkFromHtml(
                 html = html,
@@ -7728,7 +8043,8 @@ class GpswoxApiClient {
                 base = base,
                 acceptHtmlPage = false,
                 vehicles = vehicles,
-                periodMonths = periodMonths
+                periodMonths = periodMonths,
+                expectedMonthlyTotal = expectedMonthlyTotal
             )
             if (!resolved.isNullOrBlank() && !isNonBillingPortalUrl(resolved, base)) {
                 return resolved
@@ -7814,21 +8130,29 @@ class GpswoxApiClient {
                 }
             }
             upsertParam("months", monthsStr)
+            upsertParam("month", monthsStr)
             upsertParam("period", monthsStr)
             upsertParam("duration_months", monthsStr)
             upsertParam("duration", if (isYear) "year" else "month")
             upsertParam("duration_type", if (isYear) "years" else "months")
             upsertParam("duration_value", if (isYear) yearsCount else monthsStr)
             upsertParam("billing_cycle", if (isYear) "yearly" else "monthly")
+            upsertParam("plan_type", if (isYear) "yearly" else "monthly")
+            upsertParam("type", if (isYear) "yearly" else "monthly")
             if (isYear) {
+                upsertParam("year", yearsCount)
                 upsertParam("years", yearsCount)
                 upsertParam("yearly", "1")
                 upsertParam("is_yearly", "1")
+                upsertParam("annual", "1")
+                upsertParam("is_annual", "1")
             }
             val cleanBaseHost = baseHost?.removePrefix("www.") ?: ""
             val discoveredPlan = discoveredPlanIdsByHost["$cleanBaseHost|${if (isYear) "1y" else "1m"}"]
             if (!discoveredPlan.isNullOrBlank()) {
                 upsertParam("plan_id", discoveredPlan)
+                upsertParam("device_plan_id", discoveredPlan)
+                upsertParam("billing_plan_id", discoveredPlan)
             }
         }
         return if (modified) builder.build().toString() else url
@@ -7866,6 +8190,10 @@ class GpswoxApiClient {
             "api/get_user_data",
             "api/get_device_plans",
             "api/device_plans",
+            "api/get_plans",
+            "api/plans",
+            "api/billing_plans",
+            "api/get_billing_plans",
             "api/billing",
             "api/subscriptions",
             "api/billing/devices",
@@ -7877,11 +8205,17 @@ class GpswoxApiClient {
         val collected = java.util.concurrent.ConcurrentHashMap<Long, Double>()
         val accountDefaultRef = java.util.concurrent.atomic.AtomicReference<Double?>(null)
         val isWebCookie = isWebCookieSessionHash(apiHash)
+        val firstVehicleId = vehicles.firstOrNull { it.id > 0L }?.id
 
         fun tryRateEndpoint(path: String): Boolean {
             val httpUrl = "$base/$path".toHttpUrlOrNull()?.newBuilder()
                 ?.addQueryParameter("lang", "en")
-                ?.apply { if (!isWebCookie) addQueryParameter("user_api_hash", apiHash) }
+                ?.apply {
+                    if (!isWebCookie) addQueryParameter("user_api_hash", apiHash)
+                    if (firstVehicleId != null && (path.contains("plan") || path.contains("billing") || path.contains("subscri"))) {
+                        addQueryParameter("device_id", firstVehicleId.toString())
+                    }
+                }
                 ?.build() ?: return false
             runCatching {
                 val request = Request.Builder()
@@ -7917,8 +8251,14 @@ class GpswoxApiClient {
             }
         } else if (baseHost.isNotBlank() && discoveredPlanIdsByHost["$baseHost|1y"] == null) {
             // Even when get_user_data provided a default rate, still fetch plan IDs in parallel for 1m/1y Pay Bill
-            val planPaths = listOf("api/get_device_plans", "api/device_plans")
-                .filterNot { isUnsupportedApiPath(baseHost, it) }
+            val planPaths = listOf(
+                "api/get_device_plans",
+                "api/device_plans",
+                "api/get_plans",
+                "api/plans",
+                "api/billing_plans",
+                "api/get_billing_plans"
+            ).filterNot { isUnsupportedApiPath(baseHost, it) }
             if (planPaths.isNotEmpty()) {
                 raceFirstNonNull(planPaths) { path ->
                     tryRateEndpoint(path)
@@ -7930,7 +8270,7 @@ class GpswoxApiClient {
 
         // Fallback to web billing/subscription pages if API endpoints returned no rates OR yearly plan_id is still missing
         if (collected.isEmpty() && accountDefaultRate == null || (baseHost.isNotBlank() && discoveredPlanIdsByHost["$baseHost|1y"] == null)) {
-            val webPaths = listOf("payments/subscriptions", "subscriptions", "billing", "payments", "paybill")
+            val webPaths = listOf("payments/subscriptions", "device_plans", "subscriptions", "billing", "payments", "paybill")
                 .filterNot { isUnsupportedApiPath(baseHost, it) }
             for (path in webPaths) {
                 val httpUrl = "$base/$path".toHttpUrlOrNull()?.newBuilder()
@@ -8058,47 +8398,123 @@ class GpswoxApiClient {
         vehicles: List<FleetVehicle>
     ) {
         if (baseHost.isBlank() || apiHash.isBlank()) return
-        val candidatePaths = listOf("api/get_device_plans", "api/device_plans")
-            .filterNot { isUnsupportedApiPath(baseHost, it) }
-        if (candidatePaths.isEmpty()) return
+        val firstVehicleId = vehicles.firstOrNull { it.id > 0L }?.id
         val fastPlanClient = apiClient.newBuilder()
             .connectTimeout(2, TimeUnit.SECONDS)
             .readTimeout(2, TimeUnit.SECONDS)
             .callTimeout(2500, TimeUnit.MILLISECONDS)
             .build()
-        raceFirstNonNull(candidatePaths) { path ->
-            val httpUrl = "$base/$path".toHttpUrlOrNull()?.newBuilder()
-                ?.addQueryParameter("lang", "en")
-                ?.addQueryParameter("user_api_hash", apiHash)
-                ?.build() ?: return@raceFirstNonNull null
-            runCatching {
-                val req = Request.Builder()
-                    .url(httpUrl)
-                    .get()
-                    .header("Accept", "application/json")
-                    .build()
-                executeCallWithCancellation(
-                    fastPlanClient,
-                    req,
-                    kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
-                ) { resp ->
-                    if (resp.code == 404) {
-                        markUnsupportedApiPath(baseHost, path)
-                        return@runCatching null
+        val candidatePaths = listOf(
+            "api/get_device_plans",
+            "api/device_plans",
+            "api/get_plans",
+            "api/plans",
+            "api/billing_plans",
+            "api/get_billing_plans"
+        ).filterNot { isUnsupportedApiPath(baseHost, it) }
+        if (candidatePaths.isNotEmpty()) {
+            raceFirstNonNull(candidatePaths) { path ->
+                val httpUrl = "$base/$path".toHttpUrlOrNull()?.newBuilder()
+                    ?.addQueryParameter("lang", "en")
+                    ?.addQueryParameter("user_api_hash", apiHash)
+                    ?.apply {
+                        if (firstVehicleId != null) {
+                            addQueryParameter("device_id", firstVehicleId.toString())
+                        }
                     }
-                    if (!resp.isSuccessful) return@runCatching null
-                    val body = resp.body?.string().orEmpty().trim()
-                    if (body.startsWith("{") || body.startsWith("[")) {
-                        extractRatesFromJsonBody(body, mutableMapOf(), vehicles, baseHost)
+                    ?.build() ?: return@raceFirstNonNull null
+                runCatching {
+                    val req = Request.Builder()
+                        .url(httpUrl)
+                        .get()
+                        .header("Accept", "application/json")
+                        .build()
+                    executeCallWithCancellation(
+                        fastPlanClient,
+                        req,
+                        kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                    ) { resp ->
+                        if (resp.code == 404) {
+                            markUnsupportedApiPath(baseHost, path)
+                            return@runCatching null
+                        }
+                        if (!resp.isSuccessful) return@runCatching null
+                        val body = resp.body?.string().orEmpty().trim()
+                        if (body.startsWith("{") || body.startsWith("[")) {
+                            extractRatesFromJsonBody(body, mutableMapOf(), vehicles, baseHost)
+                        }
+                        discoveredPlanIdsByHost["$baseHost|1y"]
                     }
-                    discoveredPlanIdsByHost["$baseHost|1y"]
+                }.getOrNull()
+            }
+        }
+        if (discoveredPlanIdsByHost["$baseHost|1y"] == null) {
+            val webPlanPaths = listOf("payments/subscriptions", "device_plans", "billing")
+                .filterNot { isUnsupportedApiPath(baseHost, it) }
+            if (webPlanPaths.isNotEmpty()) {
+                raceFirstNonNull(webPlanPaths) { path ->
+                    val httpUrl = "$base/$path".toHttpUrlOrNull()?.newBuilder()
+                        ?.addQueryParameter("user_api_hash", apiHash)
+                        ?.apply {
+                            if (firstVehicleId != null) addQueryParameter("device_id", firstVehicleId.toString())
+                        }
+                        ?.build() ?: return@raceFirstNonNull null
+                    runCatching {
+                        val req = Request.Builder()
+                            .url(httpUrl)
+                            .get()
+                            .header("Accept", "text/html,application/json")
+                            .build()
+                        executeCallWithCancellation(
+                            fastPlanClient,
+                            req,
+                            kotlinx.coroutines.currentCoroutineContext()[kotlinx.coroutines.Job]
+                        ) { resp ->
+                            if (resp.code == 404) {
+                                markUnsupportedApiPath(baseHost, path)
+                                return@runCatching null
+                            }
+                            if (!resp.isSuccessful) return@runCatching null
+                            val body = resp.body?.string().orEmpty()
+                            if (body.isNotBlank()) {
+                                val trimmed = body.trimStart()
+                                if (trimmed.startsWith("{") || trimmed.startsWith("[")) {
+                                    extractRatesFromJsonBody(trimmed, mutableMapOf(), vehicles, baseHost)
+                                } else {
+                                    capturePlanIdsFromBillingHtml(body, baseHost)
+                                }
+                            }
+                            discoveredPlanIdsByHost["$baseHost|1y"]
+                        }
+                    }.getOrNull()
                 }
-            }.getOrNull()
+            }
         }
     }
 
-    private fun capturePlanIdsFromBillingHtml(html: String, baseHost: String) {
+    internal fun capturePlanIdsFromBillingHtml(html: String, baseHost: String) {
         if (html.isBlank() || baseHost.isBlank()) return
+        fun recordPlanByText(planId: String, combinedRaw: String) {
+            val cleanId = planId.trim()
+            if (cleanId.isBlank()) return
+            val combined = combinedRaw.lowercase(Locale.US)
+            if (combined.contains("12 month") || combined.contains("12month") || combined.contains("1 year") ||
+                combined.contains("1year") || combined.contains("yearly") || combined.contains("annual") ||
+                combined.contains("১২ মাস") || combined.contains("১ বছর") || combined.contains("বার্ষিক") ||
+                combined.contains("বাৎসরিক") ||
+                combined.contains("data-months=\"12\"") || combined.contains("data-months='12'") ||
+                combined.contains("data-duration=\"year\"") || combined.contains("data-duration='year'")
+            ) {
+                discoveredPlanIdsByHost.putIfAbsent("$baseHost|1y", cleanId)
+            } else if ((combined.contains("1 month") || combined.contains("1month") || combined.contains("monthly") ||
+                    combined.contains("১ মাস") || combined.contains("মাসিক") ||
+                    combined.contains("data-months=\"1\"") || combined.contains("data-months='1'")) &&
+                !combined.contains("12") && !combined.contains("year") && !combined.contains("annual")
+            ) {
+                discoveredPlanIdsByHost.putIfAbsent("$baseHost|1m", cleanId)
+            }
+        }
+
         val selectRegex = Regex(
             """<select\b([^>]*)>(.*?)</select>""",
             setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)
@@ -8109,25 +8525,50 @@ class GpswoxApiClient {
         )
         for (sm in selectRegex.findAll(html)) {
             val sAttrs = sm.groupValues[1].lowercase(Locale.US)
-            if (!sAttrs.contains("plan")) continue
+            if (!sAttrs.contains("plan") && !sAttrs.contains("package") && !sAttrs.contains("subscription")) continue
             for (om in optionRegex.findAll(sm.groupValues[2])) {
                 val oAttrs = om.groupValues[1]
-                val label = om.groupValues[2].replace(Regex("<[^>]+>"), " ").lowercase(Locale.US)
+                val label = om.groupValues[2].replace(Regex("<[^>]+>"), " ")
                 val valMatch = Regex("""value\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(oAttrs)
                 val planId = valMatch?.groupValues?.getOrNull(1)?.trim().orEmpty()
-                if (planId.isBlank()) continue
-                val combined = "$label ${oAttrs.lowercase(Locale.US)}"
-                if (combined.contains("12 month") || combined.contains("1 year") || combined.contains("yearly") ||
-                    combined.contains("annual") || combined.contains("১ বছর") || combined.contains("১২ মাস") ||
-                    combined.contains("data-months=\"12\"") || combined.contains("data-months='12'")
-                ) {
-                    discoveredPlanIdsByHost.putIfAbsent("$baseHost|1y", planId)
-                } else if ((combined.contains("1 month") || combined.contains("monthly") || combined.contains("১ মাস")) &&
-                    !combined.contains("12") && !combined.contains("year")
-                ) {
-                    discoveredPlanIdsByHost.putIfAbsent("$baseHost|1m", planId)
-                }
+                recordPlanByText(planId, "$label $oAttrs")
             }
+        }
+
+        // Capture <input type="radio" name="plan_id|device_plan_id|billing_plan_id|plan" value="...">
+        val radioRegex = Regex("""<input\b([^>]*\btype\s*=\s*["']?radio["']?[^>]*)>([^<]{0,200})""", RegexOption.IGNORE_CASE)
+        for (rm in radioRegex.findAll(html)) {
+            val attrs = rm.groupValues[1]
+            val lowerAttrs = attrs.lowercase(Locale.US)
+            if (!lowerAttrs.contains("plan") && !lowerAttrs.contains("package") && !lowerAttrs.contains("subscription")) continue
+            val valMatch = Regex("""value\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE).find(attrs) ?: continue
+            recordPlanByText(valMatch.groupValues[1], "$attrs ${rm.groupValues[2]}")
+        }
+
+        // Capture <form> blocks with hidden <input name="plan_id|plan|device_plan_id|billing_plan_id" value="...">
+        val formRegex = Regex("""<form\b([^>]*)>(.*?)</form>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val hiddenPlanInputRegex = Regex(
+            """<input\b[^>]*name\s*=\s*["'](?:plan_id|device_plan_id|billing_plan_id|plan)["'][^>]*value\s*=\s*["']([^"']+)["']|<input\b[^>]*value\s*=\s*["']([^"']+)["'][^>]*name\s*=\s*["'](?:plan_id|device_plan_id|billing_plan_id|plan)["']""",
+            RegexOption.IGNORE_CASE
+        )
+        for (fm in formRegex.findAll(html)) {
+            val formBody = fm.groupValues[2]
+            val hiddenMatch = hiddenPlanInputRegex.find(formBody) ?: continue
+            val planId = hiddenMatch.groupValues[1].ifBlank { hiddenMatch.groupValues[2] }.trim()
+            val formText = formBody.replace(Regex("<[^>]+>"), " ")
+            recordPlanByText(planId, "${fm.groupValues[1]} $formText")
+        }
+
+        // Capture data-plan-id="..." or href="...plan_id=..."
+        val dataPlanRegex = Regex("""<(?:a|button|div|li|label)\b([^>]*data-plan-id\s*=\s*["']([^"']+)["'][^>]*)>(.*?)</(?:a|button|div|li|label)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        for (dm in dataPlanRegex.findAll(html)) {
+            val text = dm.groupValues[3].replace(Regex("<[^>]+>"), " ")
+            recordPlanByText(dm.groupValues[2], "${dm.groupValues[1]} $text")
+        }
+        val hrefPlanRegex = Regex("""<(?:a|button)\b([^>]*href\s*=\s*["'][^"']*[?&](?:plan_id|device_plan_id|billing_plan_id)=([^"'&\s]+)[^"']*["'][^>]*)>(.*?)</(?:a|button)>""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        for (hm in hrefPlanRegex.findAll(html)) {
+            val text = hm.groupValues[3].replace(Regex("<[^>]+>"), " ")
+            recordPlanByText(hm.groupValues[2], "${hm.groupValues[1]} $text")
         }
     }
 
@@ -8135,7 +8576,11 @@ class GpswoxApiClient {
         for (i in 0 until arr.length()) {
             val item = arr.optJSONObject(i) ?: continue
             val planId = item.optString("plan_id").ifBlank {
-                item.optLong("id", -1L).takeIf { it > 0L }?.toString().orEmpty()
+                item.optString("device_plan_id").ifBlank {
+                    item.optString("billing_plan_id").ifBlank {
+                        item.optLong("id", -1L).takeIf { it > 0L }?.toString().orEmpty()
+                    }
+                }
             }.trim()
             if (planId.isBlank() || item.has("imei")) continue
             val durType = item.optString("duration_type").lowercase(Locale.US)
@@ -8144,8 +8589,18 @@ class GpswoxApiClient {
             val days = item.optInt("days", -1)
             val period = item.optInt("period", -1)
             val duration = item.optInt("duration", -1)
-            val title = (item.optString("title") + " " + item.optString("name") + " " + item.optString("duration")).lowercase(Locale.US)
-            val isYearPlan = (durType.startsWith("year") && durVal >= 1) ||
+            val title = listOf(
+                item.optString("title"),
+                item.optString("name"),
+                item.optString("label"),
+                item.optString("plan_name"),
+                item.optString("description"),
+                item.optString("duration"),
+                item.optString("billing_cycle"),
+                item.optString("interval"),
+                item.optString("cycle")
+            ).joinToString(" ").lowercase(Locale.US)
+            val isYearPlan = (durType.startsWith("year") && (durVal < 0 || durVal >= 1)) ||
                 (durType.startsWith("month") && durVal >= 12) ||
                 (durType.startsWith("day") && durVal >= 360) ||
                 months >= 12 ||
@@ -8154,20 +8609,23 @@ class GpswoxApiClient {
                 days >= 360 ||
                 title.contains("year") ||
                 title.contains("12 month") ||
+                title.contains("12month") ||
                 title.contains("12m") ||
                 title.contains("1y") ||
                 title.contains("annual") ||
                 title.contains("১ বছর") ||
                 title.contains("১২ মাস") ||
-                title.contains("বার্ষিক")
+                title.contains("বার্ষিক") ||
+                title.contains("বাৎসরিক")
             val isMonthPlan = (!isYearPlan) && (
-                (durType.startsWith("month") && durVal == 1) ||
+                (durType.startsWith("month") && (durVal < 0 || durVal == 1)) ||
                     (durType.startsWith("day") && durVal in 28..31) ||
                     months == 1 ||
                     period == 1 ||
                     duration == 1 ||
                     days in 28..31 ||
                     title.contains("1 month") ||
+                    title.contains("1month") ||
                     title.contains("monthly") ||
                     title.contains("১ মাস") ||
                     title.contains("মাসিক")
@@ -8352,10 +8810,44 @@ class GpswoxApiClient {
         formResolutionDepth: Int = 2,
         refererUrl: String? = null,
         csrfToken: String? = null,
+        expectedMonthlyTotal: Double? = null,
         cancellationJob: kotlinx.coroutines.Job? = null,
-        outBlockedPath: java.util.concurrent.atomic.AtomicReference<String?>? = null
+        outBlockedPath: java.util.concurrent.atomic.AtomicReference<String?>? = null,
+        outMonthlyMismatch: java.util.concurrent.atomic.AtomicBoolean? = null
     ): String? = runCatching {
         val baseHost = base.toHttpUrlOrNull()?.host?.lowercase(Locale.US)?.removePrefix("www.") ?: ""
+        fun passesYearlyAmountCheck(candidateUrl: String, meta: InvoiceMeta = InvoiceMeta()): Boolean {
+            if (isLikelyMonthlyInvoiceMismatch(
+                    periodMonths = periodMonths,
+                    expectedMonthlyTotal = expectedMonthlyTotal,
+                    detectedAmount = meta.amount,
+                    detectedMonths = meta.months,
+                    detectedPeriodText = meta.periodText
+                )
+            ) {
+                outMonthlyMismatch?.set(true)
+                return false
+            }
+            val shouldInspectRemote = (periodMonths ?: 1) >= 12 &&
+                expectedMonthlyTotal != null &&
+                expectedMonthlyTotal > 0.0 &&
+                meta.amount == null &&
+                meta.months == null &&
+                isExternalGatewayUrl(candidateUrl, base)
+            if (shouldInspectRemote && inspectExternalCheckoutMonthlyMismatch(
+                    apiClient = probeClient,
+                    checkoutUrl = candidateUrl,
+                    periodMonths = periodMonths,
+                    expectedMonthlyTotal = expectedMonthlyTotal,
+                    cancellationJob = cancellationJob
+                )
+            ) {
+                outMonthlyMismatch?.set(true)
+                return false
+            }
+            return true
+        }
+
         var currentUrl = httpUrl
         var currentBody = postBody
         for (hop in 0 until 5) {
@@ -8397,9 +8889,9 @@ class GpswoxApiClient {
                     }
                     val nextHttpUrl = normalized.toHttpUrlOrNull() ?: return@runCatching normalized
                     val targetHost = nextHttpUrl.host.lowercase(Locale.US).removePrefix("www.")
-                    // External payment gateway (e.g., PayStation / SSLCommerz / bKash) -> return immediately!
+                    // External payment gateway (e.g., PayStation / SSLCommerz / bKash) -> validate & return!
                     if (baseHost.isNotBlank() && targetHost != baseHost && !targetHost.endsWith(".$baseHost")) {
-                        return@runCatching normalized
+                        return@runCatching if (passesYearlyAmountCheck(normalized)) normalized else null
                     }
                     currentUrl = nextHttpUrl
                     currentBody = null
@@ -8417,12 +8909,15 @@ class GpswoxApiClient {
 
                 if (raw.startsWith("{") || raw.startsWith("[")) {
                     val parsed = runCatching { JSONTokener(raw).nextValue() }.getOrNull()
-                    return@runCatching extractPaymentUrlFromJson(parsed, base)
+                    val candidate = extractPaymentUrlFromJson(parsed, base)
                         ?: extractExternalGatewayFromHtml(raw, base)
+                        ?: return@runCatching null
+                    val meta = extractInvoiceMetadataFromJson(parsed)
+                    return@runCatching if (passesYearlyAmountCheck(candidate, meta)) candidate else null
                 }
                 if (raw.startsWith("http://", ignoreCase = true) || raw.startsWith("https://", ignoreCase = true)) {
-                    normalizePaymentUrl(raw.lineSequence().firstOrNull()?.trim(), base)?.let {
-                        return@runCatching it
+                    normalizePaymentUrl(raw.lineSequence().firstOrNull()?.trim(), base)?.let { candidate ->
+                        return@runCatching if (passesYearlyAmountCheck(candidate)) candidate else null
                     }
                 }
 
@@ -8458,6 +8953,7 @@ class GpswoxApiClient {
                     if (forms.isNotEmpty()) {
                         for (form in forms.take(3)) {
                             if (isNonBillingPortalUrl(form.actionUrl, base)) continue
+                            val formMismatchRef = java.util.concurrent.atomic.AtomicBoolean(false)
                             val submitted = submitBillingForm(
                                 probeClient = probeClient,
                                 form = form,
@@ -8466,15 +8962,20 @@ class GpswoxApiClient {
                                 vehicles = vehicles,
                                 periodMonths = periodMonths,
                                 nextDepth = formResolutionDepth - 1,
-                                allowHtmlPageFallback = acceptHtmlPage
+                                allowHtmlPageFallback = acceptHtmlPage,
+                                expectedMonthlyTotal = expectedMonthlyTotal,
+                                outMonthlyMismatch = formMismatchRef
                             )
+                            if (formMismatchRef.get()) {
+                                outMonthlyMismatch?.set(true)
+                            }
                             if (!submitted.isNullOrBlank() && !isNonBillingPortalUrl(submitted, base)) {
                                 return@runCatching submitted
                             }
                         }
                     }
                     extractExternalGatewayFromHtml(raw, base)?.let { ext ->
-                        if (!isNonBillingPortalUrl(ext, base)) return@runCatching ext
+                        if (!isNonBillingPortalUrl(ext, base) && passesYearlyAmountCheck(ext)) return@runCatching ext
                     }
                     if (formResolutionDepth > 0) {
                         extractBestPortalCheckoutLinkFromHtml(
@@ -8499,7 +9000,9 @@ class GpswoxApiClient {
                                     periodMonths = periodMonths,
                                     formResolutionDepth = (formResolutionDepth - 1).coerceAtLeast(0),
                                     refererUrl = currentUrl.toString(),
-                                    cancellationJob = cancellationJob
+                                    expectedMonthlyTotal = expectedMonthlyTotal,
+                                    cancellationJob = cancellationJob,
+                                    outMonthlyMismatch = outMonthlyMismatch
                                 )
                                 if (!followed.isNullOrBlank() && !isNonBillingPortalUrl(followed, base)) {
                                     return@runCatching followed
@@ -8525,7 +9028,9 @@ class GpswoxApiClient {
         vehicles: List<FleetVehicle> = emptyList(),
         periodMonths: Int? = null,
         nextDepth: Int = 1,
-        allowHtmlPageFallback: Boolean = true
+        allowHtmlPageFallback: Boolean = true,
+        expectedMonthlyTotal: Double? = null,
+        outMonthlyMismatch: java.util.concurrent.atomic.AtomicBoolean? = null
     ): String? {
         if (isNonBillingPortalUrl(form.actionUrl, base)) return null
         val actionHttp = form.actionUrl.toHttpUrlOrNull() ?: return null
@@ -8548,7 +9053,9 @@ class GpswoxApiClient {
                 periodMonths = periodMonths,
                 formResolutionDepth = nextDepth.coerceAtLeast(0),
                 refererUrl = refererUrl,
-                csrfToken = form.csrfToken
+                csrfToken = form.csrfToken,
+                expectedMonthlyTotal = expectedMonthlyTotal,
+                outMonthlyMismatch = outMonthlyMismatch
             )
         }
 
@@ -8565,7 +9072,9 @@ class GpswoxApiClient {
             periodMonths = periodMonths,
             formResolutionDepth = nextDepth.coerceAtLeast(0),
             refererUrl = refererUrl,
-            csrfToken = form.csrfToken
+            csrfToken = form.csrfToken,
+            expectedMonthlyTotal = expectedMonthlyTotal,
+            outMonthlyMismatch = outMonthlyMismatch
         ) ?: probePaymentCandidate(
             probeClient = probeClient,
             httpUrl = getUrl,
@@ -8576,7 +9085,9 @@ class GpswoxApiClient {
             periodMonths = periodMonths,
             formResolutionDepth = nextDepth.coerceAtLeast(0),
             refererUrl = refererUrl,
-            csrfToken = form.csrfToken
+            csrfToken = form.csrfToken,
+            expectedMonthlyTotal = expectedMonthlyTotal,
+            outMonthlyMismatch = outMonthlyMismatch
         )
     }
 

@@ -84,6 +84,7 @@ internal object BillingFormParser {
     internal enum class ApiPayParamMode {
         MINIMAL_MONTHS,
         YEARLY_EXPLICIT,
+        YEARLY_SINGULAR_TEXT,
         CLEAN_NUMERIC,
         TEXT_PERIOD,
         DURATION_VALUE_TYPE,
@@ -128,13 +129,20 @@ internal object BillingFormParser {
             params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
             params += "duration" to if (isYear) "year" else "month"
             params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+            params += "plan_type" to if (isYear) "yearly" else "monthly"
+            params += "type" to if (isYear) "yearly" else "monthly"
             if (isYear) {
                 params += "years" to yearsCount
+                params += "year" to yearsCount
                 params += "yearly" to "1"
                 params += "is_yearly" to "1"
+                params += "annual" to "1"
+                params += "is_annual" to "1"
             }
             if (!serverPlanId.isNullOrBlank()) {
                 params += "plan_id" to serverPlanId
+                params += "device_plan_id" to serverPlanId
+                params += "billing_plan_id" to serverPlanId
             }
         }
         return params
@@ -180,7 +188,8 @@ internal object BillingFormParser {
                     }
                     ApiPayParamMode.MULTI_ARRAY_DEVICES,
                     ApiPayParamMode.MULTI_DEVICES_PAYSTATION,
-                    ApiPayParamMode.YEARLY_EXPLICIT -> {
+                    ApiPayParamMode.YEARLY_EXPLICIT,
+                    ApiPayParamMode.YEARLY_SINGULAR_TEXT -> {
                         // Pure GPSWOX `devices[]` array
                         cleanVehicles.forEach { v -> params += "devices[]" to v.id.toString() }
                     }
@@ -216,18 +225,51 @@ internal object BillingFormParser {
                 }
                 ApiPayParamMode.YEARLY_EXPLICIT -> {
                     params += "months" to periodMonths.toString()
+                    params += "month" to periodMonths.toString()
                     params += "duration_months" to periodMonths.toString()
                     params += "period" to periodMonths.toString()
                     params += "years" to if (isYear) yearsCount else "0"
+                    params += "year" to if (isYear) yearsCount else "0"
                     params += "yearly" to if (isYear) "1" else "0"
                     params += "is_yearly" to if (isYear) "1" else "0"
+                    params += "annual" to if (isYear) "1" else "0"
+                    params += "is_annual" to if (isYear) "1" else "0"
                     params += "duration" to if (isYear) "year" else "month"
                     params += "duration_type" to if (isYear) "years" else "months"
                     params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
                     params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+                    params += "cycle" to if (isYear) "yearly" else "monthly"
+                    params += "plan_type" to if (isYear) "yearly" else "monthly"
+                    params += "type" to if (isYear) "yearly" else "monthly"
                     params += "plan" to (serverPlanId?.takeIf { it.isNotBlank() } ?: if (isYear) "yearly" else "monthly")
                     if (!serverPlanId.isNullOrBlank()) {
                         params += "plan_id" to serverPlanId
+                        params += "device_plan_id" to serverPlanId
+                        params += "billing_plan_id" to serverPlanId
+                    }
+                    params += "gateway" to "paystation"
+                    params += "payment_gateway" to "paystation"
+                    params += "payment_method" to "paystation"
+                }
+                ApiPayParamMode.YEARLY_SINGULAR_TEXT -> {
+                    params += "months" to periodMonths.toString()
+                    params += "month" to periodMonths.toString()
+                    params += "duration_months" to periodMonths.toString()
+                    params += "period" to if (isYear) "yearly" else "monthly"
+                    params += "duration" to periodMonths.toString()
+                    params += "duration_type" to if (isYear) "year" else "month"
+                    params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+                    params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+                    params += "plan_type" to if (isYear) "yearly" else "monthly"
+                    params += "type" to if (isYear) "yearly" else "monthly"
+                    params += "years" to if (isYear) yearsCount else "0"
+                    params += "year" to if (isYear) yearsCount else "0"
+                    params += "yearly" to if (isYear) "1" else "0"
+                    params += "is_yearly" to if (isYear) "1" else "0"
+                    if (!serverPlanId.isNullOrBlank()) {
+                        params += "plan_id" to serverPlanId
+                        params += "device_plan_id" to serverPlanId
+                        params += "billing_plan_id" to serverPlanId
                     }
                     params += "gateway" to "paystation"
                     params += "payment_gateway" to "paystation"
@@ -243,9 +285,20 @@ internal object BillingFormParser {
                     params += "period" to periodMonths.toString()
                     params += "duration" to periodMonths.toString()
                     if (isYear) {
+                        params += "duration_months" to periodMonths.toString()
+                        params += "duration_type" to "years"
+                        params += "duration_value" to yearsCount
+                        params += "billing_cycle" to "yearly"
+                        params += "plan_type" to "yearly"
+                        params += "type" to "yearly"
                         params += "years" to yearsCount
                         params += "yearly" to "1"
                         params += "is_yearly" to "1"
+                        if (!serverPlanId.isNullOrBlank()) {
+                            params += "plan_id" to serverPlanId
+                            params += "device_plan_id" to serverPlanId
+                            params += "billing_plan_id" to serverPlanId
+                        }
                     }
                 }
                 ApiPayParamMode.GATEWAY_PAYSTATION,
@@ -257,6 +310,8 @@ internal object BillingFormParser {
                     params += "duration_type" to if (isYear) "years" else "months"
                     params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
                     params += "billing_cycle" to if (isYear) "yearly" else "monthly"
+                    params += "plan_type" to if (isYear) "yearly" else "monthly"
+                    params += "type" to if (isYear) "yearly" else "monthly"
                     if (isYear) {
                         params += "years" to yearsCount
                         params += "yearly" to "1"
@@ -264,6 +319,8 @@ internal object BillingFormParser {
                     }
                     if (!serverPlanId.isNullOrBlank()) {
                         params += "plan_id" to serverPlanId
+                        params += "device_plan_id" to serverPlanId
+                        params += "billing_plan_id" to serverPlanId
                     }
                     params += "gateway" to "paystation"
                     params += "payment_gateway" to "paystation"
@@ -271,12 +328,21 @@ internal object BillingFormParser {
                 }
                 ApiPayParamMode.TEXT_PERIOD -> {
                     params += "months" to periodMonths.toString()
+                    params += "duration_months" to periodMonths.toString()
                     params += "period" to if (isYear) "yearly" else "monthly"
                     params += "duration" to if (isYear) "year" else "month"
+                    params += "duration_type" to if (isYear) "years" else "months"
+                    params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
                     params += "type" to if (isYear) "yearly" else "monthly"
+                    params += "plan_type" to if (isYear) "yearly" else "monthly"
                     params += "billing_cycle" to if (isYear) "yearly" else "monthly"
-                    params += "plan" to if (isYear) "yearly" else "monthly"
+                    params += "plan" to (serverPlanId?.takeIf { it.isNotBlank() } ?: if (isYear) "yearly" else "monthly")
+                    if (!serverPlanId.isNullOrBlank()) {
+                        params += "plan_id" to serverPlanId
+                        params += "device_plan_id" to serverPlanId
+                    }
                     if (isYear) {
+                        params += "years" to yearsCount
                         params += "yearly" to "1"
                         params += "is_yearly" to "1"
                     }
@@ -284,10 +350,18 @@ internal object BillingFormParser {
                 ApiPayParamMode.DURATION_VALUE_TYPE -> {
                     val effectivePlanId = serverPlanId?.takeIf { it.isNotBlank() } ?: periodMonths.toString()
                     params += "months" to periodMonths.toString()
+                    params += "duration_months" to periodMonths.toString()
                     params += "duration_type" to if (isYear) "years" else "months"
                     params += "duration_value" to if (isYear) yearsCount else periodMonths.toString()
+                    params += "billing_cycle" to if (isYear) "yearly" else "monthly"
                     params += "plan_id" to effectivePlanId
+                    params += "device_plan_id" to effectivePlanId
                     params += "plan" to effectivePlanId
+                    if (isYear) {
+                        params += "years" to yearsCount
+                        params += "yearly" to "1"
+                        params += "is_yearly" to "1"
+                    }
                 }
                 ApiPayParamMode.FULL_COMPAT,
                 ApiPayParamMode.LEGACY_MINIMAL -> Unit
@@ -300,7 +374,8 @@ internal object BillingFormParser {
         apiHash: String,
         vehicles: List<FleetVehicle>,
         periodMonths: Int?,
-        gateway: String? = null
+        gateway: String? = null,
+        serverPlanId: String? = null
     ): String {
         fun esc(s: String): String = s
             .replace("\\", "\\\\")
@@ -324,11 +399,34 @@ internal object BillingFormParser {
         }
         if (periodMonths != null && periodMonths > 0) {
             fields += "\"months\":$periodMonths"
+            fields += "\"duration_months\":$periodMonths"
             fields += "\"period\":$periodMonths"
             fields += "\"duration\":$periodMonths"
             if (periodMonths >= 12) {
-                fields += "\"years\":${(periodMonths / 12).coerceAtLeast(1)}"
+                val yearsCount = (periodMonths / 12).coerceAtLeast(1)
+                fields += "\"years\":$yearsCount"
                 fields += "\"yearly\":1"
+                fields += "\"is_yearly\":1"
+                fields += "\"duration_type\":\"years\""
+                fields += "\"duration_value\":$yearsCount"
+                fields += "\"billing_cycle\":\"yearly\""
+                fields += "\"plan_type\":\"yearly\""
+                fields += "\"type\":\"yearly\""
+            } else {
+                fields += "\"duration_type\":\"months\""
+                fields += "\"duration_value\":$periodMonths"
+                fields += "\"billing_cycle\":\"monthly\""
+            }
+        }
+        if (!serverPlanId.isNullOrBlank()) {
+            val cleanPlan = esc(serverPlanId.trim())
+            val numericPlan = cleanPlan.toLongOrNull()
+            if (numericPlan != null) {
+                fields += "\"plan_id\":$numericPlan"
+                fields += "\"device_plan_id\":$numericPlan"
+            } else {
+                fields += "\"plan_id\":\"$cleanPlan\""
+                fields += "\"device_plan_id\":\"$cleanPlan\""
             }
         }
         if (!gateway.isNullOrBlank()) {
@@ -426,9 +524,9 @@ internal object BillingFormParser {
             val radioGroups = linkedMapOf<String, MutableList<RadioOption>>()
             val deviceCheckboxNames = linkedSetOf<String>()
             val overriddenPeriodFieldNames = setOf(
-                "months", "period", "duration_months", "duration",
-                "duration_type", "duration_value", "years", "yearly",
-                "is_yearly", "billing_cycle"
+                "months", "month", "period", "duration_months", "duration",
+                "duration_type", "duration_value", "years", "year", "yearly",
+                "is_yearly", "annual", "is_annual", "billing_cycle", "cycle", "plan_type"
             )
 
             val allInputs = INPUT_REGEX.findAll(body).toList()
@@ -452,7 +550,10 @@ internal object BillingFormParser {
                     // Strip server's default 1-month hidden values so step 5 injects the chosen period cleanly
                     continue
                 }
-                if (periodMonths != null && periodMonths > 0 && (lowerName == "plan_id" || lowerName == "plan") && type == "hidden") {
+                if (periodMonths != null && periodMonths > 0 &&
+                    lowerName in setOf("plan_id", "plan", "device_plan_id", "billing_plan_id") &&
+                    type == "hidden"
+                ) {
                     deferredHiddenPlanFields += name to value
                     continue
                 }
